@@ -1,8 +1,6 @@
 package codec
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"reflect"
@@ -13,35 +11,53 @@ func Marshal(v interface{}, opts ...Option) ([]byte, error) {
 	if len(opts) > 0 {
 		cfg = buildConfig(opts...)
 	}
-	return marshalWithConfig(v, cfg)
+	return marshalAppendWithConfig(nil, v, cfg)
 }
 
-func marshalWithConfig(v interface{}, cfg Config) ([]byte, error) {
+// MarshalAppend encodes v and appends the resulting bytes to dst, allowing
+// callers to reuse a backing slice to eliminate heap allocations.
+func MarshalAppend(dst []byte, v interface{}, opts ...Option) ([]byte, error) {
+	cfg := defaultConfig()
+	if len(opts) > 0 {
+		cfg = buildConfig(opts...)
+	}
+	return marshalAppendWithConfig(dst, v, cfg)
+}
+
+func marshalAppendWithConfig(dst []byte, v interface{}, cfg Config) ([]byte, error) {
 	vv, err := unwrapEncodeValue(v)
 	if err != nil {
 		return nil, err
 	}
-	var buf bytes.Buffer
+
+	w := byteWriter{buf: dst}
 	if vv.Kind() == reflect.Struct {
 		meta, err := getEncodeTypeMeta(vv.Type())
 		if err != nil {
 			return nil, err
 		}
 		if meta.minSize > 0 {
-			buf.Grow(meta.minSize)
+			w.grow(meta.minSize)
 		}
-		if err := encodeStructWithMeta(&buf, vv, meta, cfg); err != nil {
+		if err := encodeStructWithMeta(&w, vv, meta, cfg); err != nil {
 			return nil, err
 		}
-		return buf.Bytes(), nil
+		if w.buf == nil {
+			return []byte{}, nil
+		}
+		return w.buf, nil
 	}
-	if err := encodeReflectValue(&buf, vv, cfg); err != nil {
+
+	if err := encodeReflectValue(&w, vv, cfg); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	if w.buf == nil {
+		return []byte{}, nil
+	}
+	return w.buf, nil
 }
 
-func encodeReflectValue(buf *bytes.Buffer, vv reflect.Value, cfg Config) error {
+func encodeReflectValue(w *byteWriter, vv reflect.Value, cfg Config) error {
 	vv, err := unwrapEncodeReflectValue(vv)
 	if err != nil {
 		return err
@@ -52,25 +68,27 @@ func encodeReflectValue(buf *bytes.Buffer, vv reflect.Value, cfg Config) error {
 		if err != nil {
 			return err
 		}
-		return encodeStructWithMeta(buf, vv, meta, cfg)
+		return encodeStructWithMeta(w, vv, meta, cfg)
 	}
 
-	writer := makeBitEncoder(buf, cfg.BitLayout)
+	writer := makeBitEncoder(w, cfg.BitLayout)
 	if vv.Kind() == reflect.Array || vv.Kind() == reflect.Slice {
 		if err := encodeSliceOrArray(&writer, vv, nil, buildCollectionMeta(vv.Type(), nil), cfg); err != nil {
 			return err
 		}
-		return writer.flushPending()
+		writer.flushPending()
+		return nil
 	}
 
-	if err := encodeValue(buf, vv, nil, cfg); err != nil {
+	if err := encodeValue(w, vv, nil, cfg.ByteOrder); err != nil {
 		return err
 	}
-	return writer.flushPending()
+	writer.flushPending()
+	return nil
 }
 
-func encodeStructWithMeta(buf *bytes.Buffer, vv reflect.Value, meta *encodeTypeMeta, cfg Config) error {
-	writer := makeBitEncoder(buf, cfg.BitLayout)
+func encodeStructWithMeta(w *byteWriter, vv reflect.Value, meta *encodeTypeMeta, cfg Config) error {
+	writer := makeBitEncoder(w, cfg.BitLayout)
 
 	for i := range meta.fields {
 		fieldMeta := &meta.fields[i]
@@ -85,62 +103,78 @@ func encodeStructWithMeta(buf *bytes.Buffer, vv reflect.Value, meta *encodeTypeM
 
 		switch fieldMeta.op {
 		case fieldOpFile:
-			if err := writer.flushPending(); err != nil {
-				return err
-			}
+			writer.flushPending()
 			target, isNil := derefFieldForEncode(fieldValue, fieldMeta.ptrDepth)
 			if isNil {
 				continue
 			}
 			fileBytes, err := readFile(target.String(), cfg)
 			if err != nil {
-				return err
+				return wrapFieldError(fieldMeta.name, err)
 			}
-			if _, err := buf.Write(fileBytes); err != nil {
-				return err
-			}
+			w.writeBytes(fileBytes)
 		case fieldOpBitCount:
 			target, isNil := derefFieldForEncode(fieldValue, fieldMeta.ptrDepth)
 			if isNil {
 				continue
 			}
+			if fieldMeta.tags.BitLayout != bitLayoutInherit {
+				writer.setLayout(fieldMeta.tags.resolveBitLayout(cfg.BitLayout))
+			} else if writer.layout != cfg.BitLayout {
+				writer.setLayout(cfg.BitLayout)
+			}
 			if err := writer.writeValueBits(target, fieldMeta.tags.BitCount); err != nil {
-				return err
+				return wrapFieldError(fieldMeta.name, err)
 			}
 		case fieldOpRecursive:
-			if err := writer.flushPending(); err != nil {
-				return err
+			writer.flushPending()
+			fieldCfg := cfg
+			if fieldMeta.tags.ByteOrder != byteOrderInherit {
+				fieldCfg.ByteOrder = fieldMeta.tags.resolveByteOrder(cfg.ByteOrder)
 			}
-			if err := encodeReflectValue(buf, fieldValue, cfg); err != nil {
-				return err
+			if fieldMeta.tags.BitLayout != bitLayoutInherit {
+				fieldCfg.BitLayout = fieldMeta.tags.resolveBitLayout(cfg.BitLayout)
+			}
+			if err := encodeReflectValue(w, fieldValue, fieldCfg); err != nil {
+				return wrapFieldError(fieldMeta.name, err)
 			}
 		case fieldOpSliceOrArray:
 			target, isNil := derefFieldForEncode(fieldValue, fieldMeta.ptrDepth)
 			if isNil {
 				continue
 			}
-			if fieldMeta.collection.op != collectionOpSubBitCount {
-				if err := writer.flushPending(); err != nil {
-					return err
-				}
+			fieldCfg := cfg
+			if fieldMeta.tags.ByteOrder != byteOrderInherit {
+				fieldCfg.ByteOrder = fieldMeta.tags.resolveByteOrder(cfg.ByteOrder)
 			}
-			if err := encodeSliceOrArray(&writer, target, &fieldMeta.tags, fieldMeta.collection, cfg); err != nil {
-				return err
+			if fieldMeta.tags.BitLayout != bitLayoutInherit {
+				fieldCfg.BitLayout = fieldMeta.tags.resolveBitLayout(cfg.BitLayout)
+			}
+			if fieldMeta.collection.op == collectionOpSubBitCount {
+				writer.setLayout(fieldCfg.BitLayout)
+			} else {
+				writer.flushPending()
+			}
+			if err := encodeSliceOrArray(&writer, target, &fieldMeta.tags, fieldMeta.collection, fieldCfg); err != nil {
+				return wrapFieldError(fieldMeta.name, err)
 			}
 		default:
-			if err := writer.flushPending(); err != nil {
-				return err
-			}
+			writer.flushPending()
 			target, isNil := derefFieldForEncode(fieldValue, fieldMeta.ptrDepth)
 			if isNil {
 				continue
 			}
-			if err := encodeValue(buf, target, &fieldMeta.tags, cfg); err != nil {
-				return err
+			mode := cfg.ByteOrder
+			if fieldMeta.tags.ByteOrder != byteOrderInherit {
+				mode = fieldMeta.tags.resolveByteOrder(mode)
+			}
+			if err := encodeValue(w, target, &fieldMeta.tags, mode); err != nil {
+				return wrapFieldError(fieldMeta.name, err)
 			}
 		}
 	}
-	return writer.flushPending()
+	writer.flushPending()
+	return nil
 }
 
 func encodeSliceOrArray(writer *bitEncoder, fieldValue reflect.Value, tags *fieldTag, collection collectionMeta, cfg Config) error {
@@ -151,15 +185,13 @@ func encodeSliceOrArray(writer *bitEncoder, fieldValue reflect.Value, tags *fiel
 
 	switch collection.op {
 	case collectionOpRecursive:
-		if err := writer.flushPending(); err != nil {
-			return err
-		}
+		writer.flushPending()
 		for i := 0; i < n; i++ {
 			currentValue := fieldValue.Index(i)
 			if (currentValue.Kind() == reflect.Ptr || currentValue.Kind() == reflect.Interface) && currentValue.IsNil() {
 				continue
 			}
-			if err := encodeReflectValue(writer.buf, currentValue, cfg); err != nil {
+			if err := encodeReflectValue(writer.w, currentValue, cfg); err != nil {
 				return err
 			}
 		}
@@ -173,154 +205,96 @@ func encodeSliceOrArray(writer *bitEncoder, fieldValue reflect.Value, tags *fiel
 		}
 		return nil
 	default:
-		if err := writer.flushPending(); err != nil {
-			return err
-		}
-		return encodeScalarSliceOrArray(writer.buf, fieldValue, collection.elemKind, cfg)
+		writer.flushPending()
+		return encodeScalarSliceOrArray(writer.w, fieldValue, collection.elemKind, cfg.ByteOrder)
 	}
 }
 
-func putUint16(dst []byte, mode ByteOrderMode, v uint16) {
-	if mode == LittleEndian {
-		binary.LittleEndian.PutUint16(dst, v)
-		return
-	}
-	binary.BigEndian.PutUint16(dst, v)
-}
-
-func putUint32(dst []byte, mode ByteOrderMode, v uint32) {
-	if mode == LittleEndian {
-		binary.LittleEndian.PutUint32(dst, v)
-		return
-	}
-	binary.BigEndian.PutUint32(dst, v)
-}
-
-func putUint64(dst []byte, mode ByteOrderMode, v uint64) {
-	if mode == LittleEndian {
-		binary.LittleEndian.PutUint64(dst, v)
-		return
-	}
-	binary.BigEndian.PutUint64(dst, v)
-}
-
-func encodeScalarSliceOrArray(buf *bytes.Buffer, v reflect.Value, elemKind reflect.Kind, cfg Config) error {
+func encodeScalarSliceOrArray(w *byteWriter, v reflect.Value, elemKind reflect.Kind, mode ByteOrderMode) error {
 	n := v.Len()
-	mode := cfg.ByteOrder
-	var scratch [8]byte
 
 	switch elemKind {
 	case reflect.Uint8:
 		if v.Kind() == reflect.Slice {
-			_, err := buf.Write(v.Bytes())
-			return err
+			w.writeBytes(v.Bytes())
+			return nil
 		}
 		if v.CanAddr() {
-			_, err := buf.Write(v.Slice(0, n).Bytes())
-			return err
+			w.writeBytes(v.Slice(0, n).Bytes())
+			return nil
 		}
-		buf.Grow(n)
+		w.grow(n)
 		for i := 0; i < n; i++ {
-			if err := buf.WriteByte(byte(v.Index(i).Uint())); err != nil {
-				return err
-			}
+			w.writeByte(byte(v.Index(i).Uint()))
 		}
 		return nil
 	case reflect.Int8:
-		buf.Grow(n)
+		w.grow(n)
 		for i := 0; i < n; i++ {
-			if err := buf.WriteByte(byte(int8(v.Index(i).Int()))); err != nil {
-				return err
-			}
+			w.writeByte(byte(int8(v.Index(i).Int())))
 		}
 		return nil
 	case reflect.Bool:
-		buf.Grow(n)
+		w.grow(n)
 		for i := 0; i < n; i++ {
 			var b byte
 			if v.Index(i).Bool() {
 				b = 1
 			}
-			if err := buf.WriteByte(b); err != nil {
-				return err
-			}
+			w.writeByte(b)
 		}
 		return nil
 	case reflect.Uint16:
-		buf.Grow(n * 2)
+		w.grow(n * 2)
 		for i := 0; i < n; i++ {
-			putUint16(scratch[:2], mode, uint16(v.Index(i).Uint()))
-			if _, err := buf.Write(scratch[:2]); err != nil {
-				return err
-			}
+			w.writeUint16(mode, uint16(v.Index(i).Uint()))
 		}
 		return nil
 	case reflect.Int16:
-		buf.Grow(n * 2)
+		w.grow(n * 2)
 		for i := 0; i < n; i++ {
-			putUint16(scratch[:2], mode, uint16(int16(v.Index(i).Int())))
-			if _, err := buf.Write(scratch[:2]); err != nil {
-				return err
-			}
+			w.writeUint16(mode, uint16(int16(v.Index(i).Int())))
 		}
 		return nil
 	case reflect.Uint32:
-		buf.Grow(n * 4)
+		w.grow(n * 4)
 		for i := 0; i < n; i++ {
-			putUint32(scratch[:4], mode, uint32(v.Index(i).Uint()))
-			if _, err := buf.Write(scratch[:4]); err != nil {
-				return err
-			}
+			w.writeUint32(mode, uint32(v.Index(i).Uint()))
 		}
 		return nil
 	case reflect.Int32:
-		buf.Grow(n * 4)
+		w.grow(n * 4)
 		for i := 0; i < n; i++ {
-			putUint32(scratch[:4], mode, uint32(int32(v.Index(i).Int())))
-			if _, err := buf.Write(scratch[:4]); err != nil {
-				return err
-			}
+			w.writeUint32(mode, uint32(int32(v.Index(i).Int())))
 		}
 		return nil
 	case reflect.Float32:
-		buf.Grow(n * 4)
+		w.grow(n * 4)
 		for i := 0; i < n; i++ {
-			putUint32(scratch[:4], mode, math.Float32bits(float32(v.Index(i).Float())))
-			if _, err := buf.Write(scratch[:4]); err != nil {
-				return err
-			}
+			w.writeUint32(mode, math.Float32bits(float32(v.Index(i).Float())))
 		}
 		return nil
 	case reflect.Uint64:
-		buf.Grow(n * 8)
+		w.grow(n * 8)
 		for i := 0; i < n; i++ {
-			putUint64(scratch[:8], mode, v.Index(i).Uint())
-			if _, err := buf.Write(scratch[:8]); err != nil {
-				return err
-			}
+			w.writeUint64(mode, v.Index(i).Uint())
 		}
 		return nil
 	case reflect.Int64:
-		buf.Grow(n * 8)
+		w.grow(n * 8)
 		for i := 0; i < n; i++ {
-			putUint64(scratch[:8], mode, uint64(v.Index(i).Int()))
-			if _, err := buf.Write(scratch[:8]); err != nil {
-				return err
-			}
+			w.writeUint64(mode, uint64(v.Index(i).Int()))
 		}
 		return nil
 	case reflect.Float64:
-		buf.Grow(n * 8)
+		w.grow(n * 8)
 		for i := 0; i < n; i++ {
-			putUint64(scratch[:8], mode, math.Float64bits(v.Index(i).Float()))
-			if _, err := buf.Write(scratch[:8]); err != nil {
-				return err
-			}
+			w.writeUint64(mode, math.Float64bits(v.Index(i).Float()))
 		}
 		return nil
 	default:
 		for i := 0; i < n; i++ {
-			if err := encodeValue(buf, v.Index(i), nil, cfg); err != nil {
+			if err := encodeValue(w, v.Index(i), nil, mode); err != nil {
 				return err
 			}
 		}
@@ -328,57 +302,51 @@ func encodeScalarSliceOrArray(buf *bytes.Buffer, v reflect.Value, elemKind refle
 	}
 }
 
-func encodeValue(buf *bytes.Buffer, v reflect.Value, tags *fieldTag, cfg Config) error {
-	mode := cfg.ByteOrder
-	var scratch [8]byte
+func encodeValue(w *byteWriter, v reflect.Value, tags *fieldTag, mode ByteOrderMode) error {
 	switch v.Kind() {
 	case reflect.Bool:
 		if v.Bool() {
-			return buf.WriteByte(1)
+			w.writeByte(1)
+		} else {
+			w.writeByte(0)
 		}
-		return buf.WriteByte(0)
+		return nil
 	case reflect.Int8:
-		return buf.WriteByte(byte(int8(v.Int())))
+		w.writeByte(byte(int8(v.Int())))
+		return nil
 	case reflect.Uint8:
-		return buf.WriteByte(byte(v.Uint()))
+		w.writeByte(byte(v.Uint()))
+		return nil
 	case reflect.Int16:
-		putUint16(scratch[:2], mode, uint16(int16(v.Int())))
-		_, err := buf.Write(scratch[:2])
-		return err
+		w.writeUint16(mode, uint16(int16(v.Int())))
+		return nil
 	case reflect.Uint16:
-		putUint16(scratch[:2], mode, uint16(v.Uint()))
-		_, err := buf.Write(scratch[:2])
-		return err
+		w.writeUint16(mode, uint16(v.Uint()))
+		return nil
 	case reflect.Int32:
-		putUint32(scratch[:4], mode, uint32(int32(v.Int())))
-		_, err := buf.Write(scratch[:4])
-		return err
+		w.writeUint32(mode, uint32(int32(v.Int())))
+		return nil
 	case reflect.Uint32:
-		putUint32(scratch[:4], mode, uint32(v.Uint()))
-		_, err := buf.Write(scratch[:4])
-		return err
+		w.writeUint32(mode, uint32(v.Uint()))
+		return nil
 	case reflect.Int64:
-		putUint64(scratch[:8], mode, uint64(v.Int()))
-		_, err := buf.Write(scratch[:8])
-		return err
+		w.writeUint64(mode, uint64(v.Int()))
+		return nil
 	case reflect.Uint64:
-		putUint64(scratch[:8], mode, v.Uint())
-		_, err := buf.Write(scratch[:8])
-		return err
+		w.writeUint64(mode, v.Uint())
+		return nil
 	case reflect.Float32:
-		putUint32(scratch[:4], mode, math.Float32bits(float32(v.Float())))
-		_, err := buf.Write(scratch[:4])
-		return err
+		w.writeUint32(mode, math.Float32bits(float32(v.Float())))
+		return nil
 	case reflect.Float64:
-		putUint64(scratch[:8], mode, math.Float64bits(v.Float()))
-		_, err := buf.Write(scratch[:8])
-		return err
+		w.writeUint64(mode, math.Float64bits(v.Float()))
+		return nil
 	case reflect.String:
 		byteCount := 0
 		if tags != nil {
 			byteCount = tags.ByteCount
 		}
-		return writeFixedString(buf, v.String(), byteCount)
+		return writeFixedString(w, v.String(), byteCount)
 	default:
 		return fmt.Errorf("unsupported encode kind: %s", v.Kind())
 	}

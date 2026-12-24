@@ -2,6 +2,8 @@ package codec
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"math"
 	"testing"
 
@@ -370,4 +372,151 @@ func TestReusableCodecInstance(t *testing.T) {
 	assert.Equal(t, uint8(2), decoded.B)
 	assert.Equal(t, uint8(3), decoded.C)
 	assert.Equal(t, uint8(0x34), decoded.Suffix)
+}
+
+func TestMarshalAppendReusesBufferAndPreservesPrefix(t *testing.T) {
+	c := New()
+	input := endianFixture{Value16: 0x1234, Value32: 0x01020304}
+
+	dst := make([]byte, 2, 32)
+	dst[0], dst[1] = 0xAA, 0xBB
+
+	out, err := c.MarshalAppend(dst, &input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xAA, 0xBB, 0x12, 0x34, 0x01, 0x02, 0x03, 0x04}, out)
+
+	out2, err := MarshalAppend(out[:0], &input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x12, 0x34, 0x01, 0x02, 0x03, 0x04}, out2)
+}
+
+func TestFieldErrorIncludesNestedFieldPathAndUnwraps(t *testing.T) {
+	type inner struct {
+		Name string `encode:"byteCount:4" decode:"byteCount:4"`
+		Code uint16
+	}
+	type outer struct {
+		Inner inner
+	}
+
+	_, err := Marshal(outer{Inner: inner{Name: "toolong"}})
+	require.Error(t, err)
+	var fe *FieldError
+	require.True(t, errors.As(err, &fe))
+	assert.Equal(t, "Inner.Name", fe.Field)
+	assert.Contains(t, err.Error(), `"Inner.Name"`)
+
+	var decoded outer
+	err = Unmarshal([]byte{'a', 'b', 'c', 'd', 0x01}, &decoded)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.True(t, errors.As(err, &fe))
+	assert.Equal(t, "Inner.Code", fe.Field)
+}
+
+func TestFieldLevelByteOrderAndBitLayoutOverrides(t *testing.T) {
+	type mixedEndianAndBits struct {
+		BigVal    uint16
+		LittleVal uint16   `encode:"le" decode:"le"`
+		MSBFlags  [8]uint8 `encode:"subBitCount:1" decode:"subBitCount:1"`
+		LSBFlags  [8]uint8 `encode:"subBitCount:1,lsb" decode:"subBitCount:1,lsb"`
+		BackToBig uint32   `encode:"be" decode:"be"`
+	}
+
+	input := mixedEndianAndBits{
+		BigVal:    0x1234,
+		LittleVal: 0x1234,
+		MSBFlags:  [8]uint8{1, 0, 0, 0, 0, 0, 0, 0}, // 0x80 in MSBFirst
+		LSBFlags:  [8]uint8{1, 0, 0, 0, 0, 0, 0, 0}, // 0x01 in LSBFirst
+		BackToBig: 0x01020304,
+	}
+
+	data, err := Marshal(&input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x12, 0x34, 0x34, 0x12, 0x80, 0x01, 0x01, 0x02, 0x03, 0x04}, data)
+
+	var decoded mixedEndianAndBits
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestLenFromDynamicSliceDecoding(t *testing.T) {
+	type record struct {
+		ID uint16
+	}
+	type frame struct {
+		PayloadLen uint16
+		Payload    []byte    `decode:"lenFrom:PayloadLen"`
+		ItemCount  uint8
+		Items      []*record `decode:"lenFrom:ItemCount"`
+		FlagCount  uint8
+		Flags      []uint8   `encode:"subBitCount:1" decode:"subBitCount:1,lenFrom:FlagCount"`
+		Tail       uint16
+	}
+
+	input := frame{
+		PayloadLen: 3,
+		Payload:    []byte{0xAA, 0xBB, 0xCC},
+		ItemCount:  2,
+		Items:      []*record{{ID: 0x1111}, {ID: 0x2222}},
+		FlagCount:  5,
+		Flags:      []uint8{1, 0, 1, 1, 0},
+		Tail:       0x9988,
+	}
+
+	data, err := Marshal(&input)
+	require.NoError(t, err)
+
+	var decoded frame
+	err = Unmarshal(data, &decoded, WithDisallowTrailingBytes(true))
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestLenFromValidationAndOversizedGuard(t *testing.T) {
+	type badRef struct {
+		Items []byte `decode:"lenFrom:Missing"`
+	}
+	var b badRef
+	assert.Error(t, Unmarshal([]byte{1, 2}, &b))
+
+	type badOrder struct {
+		Items []byte `decode:"lenFrom:Count"`
+		Count uint8
+	}
+	var bo badOrder
+	assert.Error(t, Unmarshal([]byte{1, 2}, &bo))
+
+	type hugeCount struct {
+		Count uint32
+		Items []uint32 `decode:"lenFrom:Count"`
+	}
+	var hc hugeCount
+	err := Unmarshal([]byte{0x7F, 0xFF, 0xFF, 0xFF, 0x01, 0x02}, &hc)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestWithCStringTruncatesAtFirstNullByte(t *testing.T) {
+	raw := []byte{'a', 'b', 'c', 0, 'x', 'y'}
+	type s6 struct {
+		Name string `decode:"byteCount:6"`
+	}
+
+	var defaultMode s6
+	require.NoError(t, Unmarshal(raw, &defaultMode))
+	assert.Equal(t, "abc xy", defaultMode.Name)
+
+	var cMode s6
+	require.NoError(t, Unmarshal(raw, &cMode, WithCString(true)))
+	assert.Equal(t, "abc", cMode.Name)
+}
+
+func TestWithDisallowTrailingBytes(t *testing.T) {
+	var decoded endianFixture
+	err := Unmarshal([]byte{0x12, 0x34, 0x01, 0x02, 0x03, 0x04, 0xFF}, &decoded, WithDisallowTrailingBytes(true))
+	assert.ErrorIs(t, err, ErrTrailingBytes)
+
+	err = Unmarshal([]byte{0x12, 0x34, 0x01, 0x02, 0x03, 0x04}, &decoded, WithDisallowTrailingBytes(true))
+	assert.NoError(t, err)
 }

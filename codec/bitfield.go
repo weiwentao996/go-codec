@@ -1,20 +1,26 @@
 package codec
 
 import (
-	"bytes"
 	"fmt"
 	"reflect"
 )
 
 type bitEncoder struct {
-	buf    *bytes.Buffer
+	w      *byteWriter
 	layout BitLayoutMode
 	cur    byte
 	nbits  uint8
 }
 
-func makeBitEncoder(buf *bytes.Buffer, layout BitLayoutMode) bitEncoder {
-	return bitEncoder{buf: buf, layout: layout}
+func makeBitEncoder(w *byteWriter, layout BitLayoutMode) bitEncoder {
+	return bitEncoder{w: w, layout: layout}
+}
+
+func (e *bitEncoder) setLayout(layout BitLayoutMode) {
+	if e.layout != layout {
+		e.flushPending()
+		e.layout = layout
+	}
 }
 
 func (e *bitEncoder) writeValueBits(v reflect.Value, bitCount int) error {
@@ -24,10 +30,11 @@ func (e *bitEncoder) writeValueBits(v reflect.Value, bitCount int) error {
 	if bitCount <= 0 || bitCount > v.Type().Bits() {
 		return fmt.Errorf("encode bitCount %d exceeds field size %d", bitCount, v.Type().Bits())
 	}
-	return e.writeUintBits(v.Uint(), bitCount)
+	e.writeUintBits(v.Uint(), bitCount)
+	return nil
 }
 
-func (e *bitEncoder) writeUintBits(val uint64, bitCount int) error {
+func (e *bitEncoder) writeUintBits(val uint64, bitCount int) {
 	if e.layout == LSBFirst {
 		for rem := bitCount; rem > 0; {
 			space := 8 - int(e.nbits)
@@ -42,14 +49,12 @@ func (e *bitEncoder) writeUintBits(val uint64, bitCount int) error {
 			e.nbits += uint8(take)
 			rem -= take
 			if e.nbits == 8 {
-				if err := e.buf.WriteByte(e.cur); err != nil {
-					return err
-				}
+				e.w.writeByte(e.cur)
 				e.cur = 0
 				e.nbits = 0
 			}
 		}
-		return nil
+		return
 	}
 
 	for rem := bitCount; rem > 0; {
@@ -65,35 +70,38 @@ func (e *bitEncoder) writeUintBits(val uint64, bitCount int) error {
 		e.nbits += uint8(take)
 		rem -= take
 		if e.nbits == 8 {
-			if err := e.buf.WriteByte(e.cur); err != nil {
-				return err
-			}
+			e.w.writeByte(e.cur)
 			e.cur = 0
 			e.nbits = 0
 		}
 	}
-	return nil
 }
 
-func (e *bitEncoder) flushPending() error {
+func (e *bitEncoder) flushPending() {
 	if e.nbits == 0 {
-		return nil
+		return
 	}
-	err := e.buf.WriteByte(e.cur)
+	e.w.writeByte(e.cur)
 	e.cur = 0
 	e.nbits = 0
-	return err
 }
 
 type bitDecoder struct {
-	buf    *bytes.Buffer
+	r      *byteReader
 	layout BitLayoutMode
 	cur    byte
 	avail  uint8
 }
 
-func makeBitDecoder(buf *bytes.Buffer, layout BitLayoutMode) bitDecoder {
-	return bitDecoder{buf: buf, layout: layout}
+func makeBitDecoder(r *byteReader, layout BitLayoutMode) bitDecoder {
+	return bitDecoder{r: r, layout: layout}
+}
+
+func (d *bitDecoder) setLayout(layout BitLayoutMode) {
+	if d.layout != layout {
+		d.alignToByte()
+		d.layout = layout
+	}
 }
 
 func (d *bitDecoder) readBits(bitCount int) (uint64, error) {
@@ -106,7 +114,7 @@ func (d *bitDecoder) readBits(bitCount int) (uint64, error) {
 		outShift := 0
 		for rem := bitCount; rem > 0; {
 			if d.avail == 0 {
-				b, err := d.buf.ReadByte()
+				b, err := d.r.readByte()
 				if err != nil {
 					return 0, err
 				}
@@ -130,7 +138,7 @@ func (d *bitDecoder) readBits(bitCount int) (uint64, error) {
 
 	for rem := bitCount; rem > 0; {
 		if d.avail == 0 {
-			b, err := d.buf.ReadByte()
+			b, err := d.r.readByte()
 			if err != nil {
 				return 0, err
 			}

@@ -2,6 +2,7 @@ package codec
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 )
@@ -44,6 +45,7 @@ type decodeTypeMeta struct {
 
 type encodeFieldMeta struct {
 	index         int
+	name          string
 	tags          fieldTag
 	op            fieldOp
 	needsNilCheck bool
@@ -52,11 +54,14 @@ type encodeFieldMeta struct {
 }
 
 type decodeFieldMeta struct {
-	index      int
-	tags       fieldTag
-	op         fieldOp
-	ptrDepth   int
-	collection collectionMeta
+	index        int
+	name         string
+	tags         fieldTag
+	op           fieldOp
+	ptrDepth     int
+	lenFromIndex int // -1 when unused
+	lenFromPtr   int // pointer depth of lenFrom field
+	collection   collectionMeta
 }
 
 var encodeTypeMetaCache sync.Map
@@ -134,7 +139,7 @@ func buildDecodeTypeMeta(t reflect.Type) (*decodeTypeMeta, error) {
 		if sf.PkgPath != "" {
 			continue
 		}
-		fieldMeta, err := buildDecodeFieldMeta(sf, i)
+		fieldMeta, err := buildDecodeFieldMeta(t, sf, i)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +154,7 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 		return encodeFieldMeta{}, err
 	}
 	if tags.Ignore {
-		return encodeFieldMeta{index: index, tags: *tags, op: fieldOpIgnore}, nil
+		return encodeFieldMeta{index: index, name: field.Name, tags: *tags, op: fieldOpIgnore}, nil
 	}
 	if err := validateEncodeFieldTag(tags, field.Type); err != nil {
 		return encodeFieldMeta{}, err
@@ -158,6 +163,7 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 	baseType, ptrDepth := unwrapPointerType(field.Type)
 	return encodeFieldMeta{
 		index:         index,
+		name:          field.Name,
 		tags:          *tags,
 		op:            classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
 		needsNilCheck: needsEncodeNilCheck(field.Type.Kind()),
@@ -166,26 +172,54 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 	}, nil
 }
 
-func buildDecodeFieldMeta(field reflect.StructField, index int) (decodeFieldMeta, error) {
+func buildDecodeFieldMeta(structType reflect.Type, field reflect.StructField, index int) (decodeFieldMeta, error) {
 	tags, err := parseDecodeTag(field.Tag)
 	if err != nil {
 		return decodeFieldMeta{}, err
 	}
 	if tags.Ignore {
-		return decodeFieldMeta{index: index, tags: *tags, op: fieldOpIgnore}, nil
+		return decodeFieldMeta{index: index, name: field.Name, tags: *tags, op: fieldOpIgnore, lenFromIndex: -1}, nil
 	}
 	if err := validateDecodeFieldTag(tags, field.Type); err != nil {
 		return decodeFieldMeta{}, err
 	}
 
+	lenFromIndex := -1
+	lenFromPtr := 0
+	if tags.LenFrom != "" {
+		var err error
+		lenFromIndex, lenFromPtr, err = resolveLenFromField(structType, index, tags.LenFrom)
+		if err != nil {
+			return decodeFieldMeta{}, err
+		}
+	}
+
 	baseType, ptrDepth := unwrapPointerType(field.Type)
 	return decodeFieldMeta{
-		index:      index,
-		tags:       *tags,
-		op:         classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
-		ptrDepth:   ptrDepth,
-		collection: buildCollectionMeta(baseType, tags),
+		index:        index,
+		name:         field.Name,
+		tags:         *tags,
+		op:           classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
+		ptrDepth:     ptrDepth,
+		lenFromIndex: lenFromIndex,
+		lenFromPtr:   lenFromPtr,
+		collection:   buildCollectionMeta(baseType, tags),
 	}, nil
+}
+
+func resolveLenFromField(structType reflect.Type, currentIndex int, refName string) (int, int, error) {
+	for i := 0; i < currentIndex; i++ {
+		sf := structType.Field(i)
+		if sf.PkgPath != "" || sf.Name != refName {
+			continue
+		}
+		baseType, ptrDepth := unwrapPointerType(sf.Type)
+		if !isIntegerKind(baseType.Kind()) {
+			return -1, 0, fmt.Errorf("lenFrom field %q must be integer, got %s", refName, sf.Type.Kind())
+		}
+		return i, ptrDepth, nil
+	}
+	return -1, 0, fmt.Errorf("lenFrom field %q must reference a preceding exported field", refName)
 }
 
 func classifyFieldOp(fieldKind, baseKind reflect.Kind, tags *fieldTag) fieldOp {
@@ -285,6 +319,10 @@ func accumulateMinEncodeSize(minSize, pendingBits int, fieldType reflect.Type, m
 				minSize += meta.tags.ByteCount
 			} else {
 				minSize += scalarWireSize(fieldType.Kind())
+			}
+		} else if meta.op == fieldOpRecursive && fieldType.Kind() == reflect.Struct {
+			if nested, err := getEncodeTypeMeta(fieldType); err == nil {
+				minSize += nested.minSize
 			}
 		}
 		return minSize, pendingBits

@@ -8,12 +8,53 @@ import (
 	"strings"
 )
 
+type byteOrderOverride uint8
+
+const (
+	byteOrderInherit byteOrderOverride = iota
+	byteOrderBig
+	byteOrderLittle
+)
+
+type bitLayoutOverride uint8
+
+const (
+	bitLayoutInherit bitLayoutOverride = iota
+	bitLayoutMSB
+	bitLayoutLSB
+)
+
 type fieldTag struct {
 	Ignore      bool
 	BitCount    int
 	SubBitCount int
 	ByteCount   int
 	File        bool
+	ByteOrder   byteOrderOverride
+	BitLayout   bitLayoutOverride
+	LenFrom     string
+}
+
+func (t fieldTag) resolveByteOrder(base ByteOrderMode) ByteOrderMode {
+	switch t.ByteOrder {
+	case byteOrderBig:
+		return BigEndian
+	case byteOrderLittle:
+		return LittleEndian
+	default:
+		return base
+	}
+}
+
+func (t fieldTag) resolveBitLayout(base BitLayoutMode) BitLayoutMode {
+	switch t.BitLayout {
+	case bitLayoutMSB:
+		return MSBFirst
+	case bitLayoutLSB:
+		return LSBFirst
+	default:
+		return base
+	}
 }
 
 func parseEncodeTag(tag reflect.StructTag) (*fieldTag, error) {
@@ -41,6 +82,26 @@ func parseTag(tag reflect.StructTag, tagName string) (*fieldTag, error) {
 			result.Ignore = true
 		case value == "file":
 			result.File = true
+		case value == "be":
+			if result.ByteOrder == byteOrderLittle {
+				return nil, errors.New("conflicting byte order tags on field")
+			}
+			result.ByteOrder = byteOrderBig
+		case value == "le":
+			if result.ByteOrder == byteOrderBig {
+				return nil, errors.New("conflicting byte order tags on field")
+			}
+			result.ByteOrder = byteOrderLittle
+		case value == "msb":
+			if result.BitLayout == bitLayoutLSB {
+				return nil, errors.New("conflicting bit layout tags on field")
+			}
+			result.BitLayout = bitLayoutMSB
+		case value == "lsb":
+			if result.BitLayout == bitLayoutMSB {
+				return nil, errors.New("conflicting bit layout tags on field")
+			}
+			result.BitLayout = bitLayoutLSB
 		case strings.HasPrefix(value, "bitCount:"):
 			bitCount, err := parsePositiveTagInt(strings.TrimPrefix(value, "bitCount:"))
 			if err != nil {
@@ -59,6 +120,12 @@ func parseTag(tag reflect.StructTag, tagName string) (*fieldTag, error) {
 				return nil, err
 			}
 			result.ByteCount = byteCount
+		case strings.HasPrefix(value, "lenFrom:"):
+			ref := strings.TrimSpace(strings.TrimPrefix(value, "lenFrom:"))
+			if ref == "" {
+				return nil, errors.New("parse tag fail")
+			}
+			result.LenFrom = ref
 		default:
 			return nil, fmt.Errorf("unknown %s tag option %q", tagName, value)
 		}
@@ -144,6 +211,9 @@ func validateEncodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
 	if err != nil {
 		return err
 	}
+	if tags != nil && tags.LenFrom != "" {
+		return errors.New("lenFrom tag is only supported on decode")
+	}
 	if tags != nil && tags.ByteCount != 0 && kind != reflect.String {
 		return fmt.Errorf("byteCount tag requires string field, got %s", fieldType.Kind())
 	}
@@ -155,6 +225,14 @@ func validateDecodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
 	if err != nil {
 		return err
 	}
+	if tags != nil && tags.LenFrom != "" {
+		if kind != reflect.Slice {
+			return fmt.Errorf("lenFrom tag requires slice field, got %s", fieldType.Kind())
+		}
+		if tags.ByteCount != 0 {
+			return errors.New("lenFrom tag cannot be combined with byteCount tag")
+		}
+	}
 	if tags != nil && tags.ByteCount != 0 && kind != reflect.String && kind != reflect.Array && kind != reflect.Slice {
 		return fmt.Errorf("byteCount tag requires string, array, or slice field, got %s", fieldType.Kind())
 	}
@@ -164,6 +242,16 @@ func validateDecodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
 func isUnsignedIntegerKind(kind reflect.Kind) bool {
 	switch kind {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
+		return true
+	default:
+		return false
+	}
+}
+
+func isIntegerKind(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return true
 	default:
 		return false

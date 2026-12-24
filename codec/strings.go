@@ -6,25 +6,13 @@ import (
 	"strings"
 )
 
-var zeroPadding [64]byte
-
-func writeFixedString(buf *bytes.Buffer, s string, byteCount int) error {
+func writeFixedString(w *byteWriter, s string, byteCount int) error {
 	if byteCount > 0 && len(s) > byteCount {
 		return fmt.Errorf("string length %d exceeds byteCount %d", len(s), byteCount)
 	}
-	if _, err := buf.WriteString(s); err != nil {
-		return err
-	}
-	pad := byteCount - len(s)
-	for pad > 0 {
-		n := pad
-		if n > len(zeroPadding) {
-			n = len(zeroPadding)
-		}
-		if _, err := buf.Write(zeroPadding[:n]); err != nil {
-			return err
-		}
-		pad -= n
+	w.writeString(s)
+	if pad := byteCount - len(s); pad > 0 {
+		w.writeZeros(pad)
 	}
 	return nil
 }
@@ -33,7 +21,14 @@ func isTrimSpaceOrZeroASCII(b byte) bool {
 	return b == 0 || b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r'
 }
 
-func decodeFixedString(strBytes []byte) string {
+func decodeFixedString(strBytes []byte, cString bool) string {
+	if cString {
+		if idx := bytes.IndexByte(strBytes, 0); idx >= 0 {
+			return string(strBytes[:idx])
+		}
+		return string(strBytes)
+	}
+
 	start := 0
 	end := len(strBytes)
 	for start < end && isTrimSpaceOrZeroASCII(strBytes[start]) {

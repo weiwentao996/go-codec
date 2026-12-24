@@ -176,3 +176,24 @@ func BenchmarkCodecReuseUnmarshalStructWithTags(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCodecMarshalAppendReuseBuf(b *testing.B) {
+	c := New(WithByteOrder(BigEndian), WithBitLayout(MSBFirst))
+	fixture := benchmarkTaggedFixture{
+		Prefix: 0x1234,
+		Flags:  [8]uint8{1, 0, 1, 0, 1, 0, 1, 0},
+		A:      5,
+		B:      17,
+		Name:   "codec",
+		Value:  0x01020304,
+	}
+	buf := make([]byte, 0, 32)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var err error
+		buf, err = c.MarshalAppend(buf[:0], &fixture)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

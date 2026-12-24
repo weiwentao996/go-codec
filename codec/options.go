@@ -3,6 +3,7 @@ package codec
 import (
 	"bytes"
 	"errors"
+	"fmt"
 )
 
 type ByteOrderMode int
@@ -12,11 +13,13 @@ type BitLayoutMode int
 type Option func(*Config)
 
 type Config struct {
-	ByteOrder  ByteOrderMode
-	BitLayout  BitLayoutMode
-	NaNToZero  bool
-	FileReader func(path string) ([]byte, error)
-	FileWriter func(typeName string, data []byte) (string, error)
+	ByteOrder             ByteOrderMode
+	BitLayout             BitLayoutMode
+	NaNToZero             bool
+	CString               bool
+	DisallowTrailingBytes bool
+	FileReader            func(path string) ([]byte, error)
+	FileWriter            func(typeName string, data []byte) (string, error)
 }
 
 const (
@@ -29,8 +32,36 @@ const (
 	LSBFirst
 )
 
-var ErrFileReaderNotConfigured = errors.New("codec file reader is not configured")
-var ErrFileWriterNotConfigured = errors.New("codec file writer is not configured")
+var (
+	ErrFileReaderNotConfigured = errors.New("codec file reader is not configured")
+	ErrFileWriterNotConfigured = errors.New("codec file writer is not configured")
+	ErrTrailingBytes           = errors.New("codec trailing unread bytes remain")
+)
+
+// FieldError wraps a runtime encode/decode error with the struct field path.
+type FieldError struct {
+	Field string
+	Err   error
+}
+
+func (e *FieldError) Error() string {
+	return fmt.Sprintf("codec field %q: %v", e.Field, e.Err)
+}
+
+func (e *FieldError) Unwrap() error {
+	return e.Err
+}
+
+func wrapFieldError(fieldName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var fe *FieldError
+	if errors.As(err, &fe) {
+		return &FieldError{Field: fieldName + "." + fe.Field, Err: fe.Err}
+	}
+	return &FieldError{Field: fieldName, Err: err}
+}
 
 // Codec holds a pre-built Config so callers can reuse it without reallocating
 // Option slices and closures on every Marshal/Unmarshal/Decode call.
@@ -43,22 +74,25 @@ func New(opts ...Option) *Codec {
 }
 
 func (c *Codec) Marshal(v interface{}) ([]byte, error) {
-	return marshalWithConfig(v, c.cfg)
+	return marshalAppendWithConfig(nil, v, c.cfg)
+}
+
+func (c *Codec) MarshalAppend(dst []byte, v interface{}) ([]byte, error) {
+	return marshalAppendWithConfig(dst, v, c.cfg)
 }
 
 func (c *Codec) Unmarshal(data []byte, v interface{}) error {
-	return decodeWithConfig(bytes.NewBuffer(data), v, c.cfg)
+	return unmarshalWithConfig(data, v, c.cfg)
 }
 
 func (c *Codec) Decode(buf *bytes.Buffer, v interface{}) error {
-	return decodeWithConfig(buf, v, c.cfg)
+	return decodeBufferWithConfig(buf, v, c.cfg)
 }
 
 func defaultConfig() Config {
 	return Config{
 		ByteOrder: BigEndian,
 		BitLayout: MSBFirst,
-		NaNToZero: false,
 	}
 }
 
@@ -77,6 +111,22 @@ func WithBitLayout(layout BitLayoutMode) Option {
 func WithNaNToZero(enabled bool) Option {
 	return func(cfg *Config) {
 		cfg.NaNToZero = enabled
+	}
+}
+
+// WithCString configures fixed-length string decoding to terminate at the first
+// NUL (0x00) byte instead of replacing NUL bytes with spaces and trimming.
+func WithCString(enabled bool) Option {
+	return func(cfg *Config) {
+		cfg.CString = enabled
+	}
+}
+
+// WithDisallowTrailingBytes causes Unmarshal to return ErrTrailingBytes if the
+// input slice contains unread bytes after decoding finishes.
+func WithDisallowTrailingBytes(enabled bool) Option {
+	return func(cfg *Config) {
+		cfg.DisallowTrailingBytes = enabled
 	}
 }
 
