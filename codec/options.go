@@ -1,7 +1,7 @@
 package codec
 
 import (
-	"encoding/binary"
+	"bytes"
 	"errors"
 )
 
@@ -14,6 +14,7 @@ type Option func(*Config)
 type Config struct {
 	ByteOrder  ByteOrderMode
 	BitLayout  BitLayoutMode
+	NaNToZero  bool
 	FileReader func(path string) ([]byte, error)
 	FileWriter func(typeName string, data []byte) (string, error)
 }
@@ -24,25 +25,41 @@ const (
 )
 
 const (
-	LegacySameDevice BitLayoutMode = iota
-	LSBFirstLowToHigh
+	MSBFirst BitLayoutMode = iota
+	LSBFirst
 )
 
 var ErrFileReaderNotConfigured = errors.New("codec file reader is not configured")
 var ErrFileWriterNotConfigured = errors.New("codec file writer is not configured")
 
+// Codec holds a pre-built Config so callers can reuse it without reallocating
+// Option slices and closures on every Marshal/Unmarshal/Decode call.
+type Codec struct {
+	cfg Config
+}
+
+func New(opts ...Option) *Codec {
+	return &Codec{cfg: buildConfig(opts...)}
+}
+
+func (c *Codec) Marshal(v interface{}) ([]byte, error) {
+	return marshalWithConfig(v, c.cfg)
+}
+
+func (c *Codec) Unmarshal(data []byte, v interface{}) error {
+	return decodeWithConfig(bytes.NewBuffer(data), v, c.cfg)
+}
+
+func (c *Codec) Decode(buf *bytes.Buffer, v interface{}) error {
+	return decodeWithConfig(buf, v, c.cfg)
+}
+
 func defaultConfig() Config {
 	return Config{
 		ByteOrder: BigEndian,
-		BitLayout: LegacySameDevice,
+		BitLayout: MSBFirst,
+		NaNToZero: false,
 	}
-}
-
-func (cfg Config) byteOrder() binary.ByteOrder {
-	if cfg.ByteOrder == LittleEndian {
-		return binary.LittleEndian
-	}
-	return binary.BigEndian
 }
 
 func WithByteOrder(order ByteOrderMode) Option {
@@ -57,6 +74,12 @@ func WithBitLayout(layout BitLayoutMode) Option {
 	}
 }
 
+func WithNaNToZero(enabled bool) Option {
+	return func(cfg *Config) {
+		cfg.NaNToZero = enabled
+	}
+}
+
 func WithFileReader(reader func(path string) ([]byte, error)) Option {
 	return func(cfg *Config) {
 		cfg.FileReader = reader
@@ -66,13 +89,6 @@ func WithFileReader(reader func(path string) ([]byte, error)) Option {
 func WithFileWriter(writer func(typeName string, data []byte) (string, error)) Option {
 	return func(cfg *Config) {
 		cfg.FileWriter = writer
-	}
-}
-
-func WithLegacyHKimPreset() Option {
-	return func(cfg *Config) {
-		cfg.ByteOrder = BigEndian
-		cfg.BitLayout = LegacySameDevice
 	}
 }
 

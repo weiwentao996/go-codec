@@ -341,17 +341,6 @@ func TestFileTagUsesHooksWhenConfigured(t *testing.T) {
 	assert.Equal(t, "saved/path", decoded.Path)
 }
 
-func TestMarshalAndUnmarshalWithLegacyPreset(t *testing.T) {
-	data, err := Marshal(encodeSubBitCountFixture{Flags: [8]uint8{1, 0, 1, 0, 1, 0, 1, 0}}, WithLegacyHKimPreset())
-	assert.NoError(t, err)
-	assert.Equal(t, []byte{0xAA}, data)
-
-	var decoded decodeSubBitCountFixture
-	err = Unmarshal(data, &decoded, WithLegacyHKimPreset())
-	assert.NoError(t, err)
-	assert.Equal(t, [8]uint8{1, 0, 1, 0, 1, 0, 1, 0}, decoded.Flags)
-}
-
 func TestFileReaderPropagatesError(t *testing.T) {
 	expected := errors.New("read failed")
 	_, err := Marshal(encodeFileFixture{Path: "broken.bin"}, WithFileReader(func(path string) ([]byte, error) {
@@ -370,14 +359,14 @@ func TestFileWriterConsumesRemainingBytes(t *testing.T) {
 	assert.Equal(t, "ok", decoded.Path)
 }
 
-func TestDefaultMatchesLegacyPreset(t *testing.T) {
+func TestDefaultMatchesExplicitBigEndianMSBFirst(t *testing.T) {
 	fixture := mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34}
 	defaultBytes, err := Marshal(fixture)
 	assert.NoError(t, err)
 
-	legacyBytes, err := Marshal(fixture, WithLegacyHKimPreset())
+	explicitBytes, err := Marshal(fixture, WithByteOrder(BigEndian), WithBitLayout(MSBFirst))
 	assert.NoError(t, err)
-	assert.Equal(t, legacyBytes, defaultBytes)
+	assert.Equal(t, explicitBytes, defaultBytes)
 }
 
 func TestDecodeMatchesUnmarshalForSingleValue(t *testing.T) {
@@ -441,17 +430,17 @@ func TestLittleEndianChangesScalarEncodingAndDecoding(t *testing.T) {
 func TestAlternativeBitLayoutChangesBitCountEncoding(t *testing.T) {
 	fixture := mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34}
 
-	legacyBytes, err := Marshal(fixture)
+	msbBytes, err := Marshal(fixture)
 	assert.NoError(t, err)
-	assert.Equal(t, []byte{0x12, 0xAB, 0x34}, legacyBytes)
+	assert.Equal(t, []byte{0x12, 0xAB, 0x34}, msbBytes)
 
-	altBytes, err := Marshal(fixture, WithBitLayout(LSBFirstLowToHigh))
+	lsbBytes, err := Marshal(fixture, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
-	assert.Equal(t, []byte{0x12, 0xD5, 0x34}, altBytes)
-	assert.NotEqual(t, legacyBytes, altBytes)
+	assert.Equal(t, []byte{0x12, 0xD5, 0x34}, lsbBytes)
+	assert.NotEqual(t, msbBytes, lsbBytes)
 
 	var decoded mixedBitFieldDecodeFixture
-	err = Unmarshal(altBytes, &decoded, WithBitLayout(LSBFirstLowToHigh))
+	err = Unmarshal(lsbBytes, &decoded, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
 	assert.Equal(t, uint8(0x12), decoded.Prefix)
 	assert.Equal(t, uint8(5), decoded.A)
@@ -463,17 +452,17 @@ func TestAlternativeBitLayoutChangesBitCountEncoding(t *testing.T) {
 func TestAlternativeBitLayoutChangesSubBitEncoding(t *testing.T) {
 	fixture := subBitBoundaryEncodeFixture{Flags: [10]uint8{1, 0, 1, 0, 1, 0, 1, 0, 1, 1}}
 
-	legacyBytes, err := Marshal(fixture)
+	msbBytes, err := Marshal(fixture)
 	assert.NoError(t, err)
-	assert.Equal(t, []byte{0xAA, 0xC0}, legacyBytes)
+	assert.Equal(t, []byte{0xAA, 0xC0}, msbBytes)
 
-	altBytes, err := Marshal(fixture, WithBitLayout(LSBFirstLowToHigh))
+	lsbBytes, err := Marshal(fixture, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
-	assert.Equal(t, []byte{0x55, 0x03}, altBytes)
-	assert.NotEqual(t, legacyBytes, altBytes)
+	assert.Equal(t, []byte{0x55, 0x03}, lsbBytes)
+	assert.NotEqual(t, msbBytes, lsbBytes)
 
 	var decoded subBitBoundaryDecodeFixture
-	err = Unmarshal(altBytes, &decoded, WithBitLayout(LSBFirstLowToHigh))
+	err = Unmarshal(lsbBytes, &decoded, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
 	assert.Equal(t, [10]uint8{1, 0, 1, 0, 1, 0, 1, 0, 1, 1}, decoded.Flags)
 }
@@ -489,17 +478,17 @@ func TestMixedConfigurationWorksTogether(t *testing.T) {
 		B:     17,
 	}
 
-	data, err := Marshal(fixture, WithByteOrder(LittleEndian), WithBitLayout(LSBFirstLowToHigh))
+	data, err := Marshal(fixture, WithByteOrder(LittleEndian), WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
 	assert.Equal(t, []byte{0x34, 0x12, 0x8D}, data)
 }
 
-func TestMismatchedBitLayoutDoesNotDecodeLegacyBytesTheSame(t *testing.T) {
-	legacyBytes, err := Marshal(mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34})
+func TestMismatchedBitLayoutDoesNotDecodeTheSame(t *testing.T) {
+	msbBytes, err := Marshal(mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34})
 	assert.NoError(t, err)
 
 	var decoded mixedBitFieldDecodeFixture
-	err = Unmarshal(legacyBytes, &decoded, WithBitLayout(LSBFirstLowToHigh))
+	err = Unmarshal(msbBytes, &decoded, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
 	assert.NotEqual(t, uint8(5), decoded.A)
 }
@@ -531,12 +520,12 @@ func TestMetadataCacheRepeatedUnmarshalProducesSameResult(t *testing.T) {
 func TestMetadataCachePreservesConfigSpecificEncoding(t *testing.T) {
 	fixture := mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34}
 
-	legacyBytes, err := Marshal(fixture)
+	msbBytes, err := Marshal(fixture)
 	assert.NoError(t, err)
 
-	altBytes, err := Marshal(fixture, WithBitLayout(LSBFirstLowToHigh))
+	lsbBytes, err := Marshal(fixture, WithBitLayout(LSBFirst))
 	assert.NoError(t, err)
-	assert.NotEqual(t, legacyBytes, altBytes)
+	assert.NotEqual(t, msbBytes, lsbBytes)
 
 	bigEndian, err := Marshal(endianFixture{Value16: 0x1234, Value32: 0x01020304})
 	assert.NoError(t, err)

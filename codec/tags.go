@@ -4,12 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 )
-
-var tagIntPattern = regexp.MustCompile("[0-9]+")
 
 type fieldTag struct {
 	Ignore      bool
@@ -28,78 +25,122 @@ func parseDecodeTag(tag reflect.StructTag) (*fieldTag, error) {
 }
 
 func parseTag(tag reflect.StructTag, tagName string) (*fieldTag, error) {
+	raw := tag.Get(tagName)
+	if raw == "" {
+		return &fieldTag{}, nil
+	}
+
 	result := fieldTag{}
-	for _, value := range strings.Split(tag.Get(tagName), ",") {
+	for _, item := range strings.Split(raw, ",") {
+		value := strings.TrimSpace(item)
+		if value == "" {
+			continue
+		}
 		switch {
 		case value == "-":
 			result.Ignore = true
-		case strings.Contains(value, "bitCount:"):
-			bitCount, err := parseTagInt(value)
+		case value == "file":
+			result.File = true
+		case strings.HasPrefix(value, "bitCount:"):
+			bitCount, err := parsePositiveTagInt(strings.TrimPrefix(value, "bitCount:"))
 			if err != nil {
 				return nil, err
 			}
 			result.BitCount = bitCount
-		case strings.Contains(value, "subBitCount:"):
-			subBitCount, err := parseTagInt(value)
+		case strings.HasPrefix(value, "subBitCount:"):
+			subBitCount, err := parsePositiveTagInt(strings.TrimPrefix(value, "subBitCount:"))
 			if err != nil {
 				return nil, err
 			}
 			result.SubBitCount = subBitCount
-		case strings.Contains(value, "byteCount:"):
-			byteCount, err := parseTagInt(value)
+		case strings.HasPrefix(value, "byteCount:"):
+			byteCount, err := parsePositiveTagInt(strings.TrimPrefix(value, "byteCount:"))
 			if err != nil {
 				return nil, err
 			}
 			result.ByteCount = byteCount
-		case strings.Contains(value, "file"):
-			result.File = true
+		default:
+			return nil, fmt.Errorf("unknown %s tag option %q", tagName, value)
 		}
 	}
 	return &result, nil
 }
 
-func parseTagInt(tagValue string) (int, error) {
-	matched := tagIntPattern.FindString(tagValue)
-	if matched == "" {
+func parsePositiveTagInt(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return 0, errors.New("parse tag fail")
 	}
-	value, err := strconv.Atoi(matched)
-	if err != nil {
+	value, err := strconv.Atoi(trimmed)
+	if err != nil || value <= 0 {
 		return 0, errors.New("parse tag fail")
 	}
 	return value, nil
 }
 
-func validateCommonFieldTag(tags *fieldTag, fieldType reflect.Type) (kind reflect.Kind, err error) {
+func unwrapPointerType(t reflect.Type) (base reflect.Type, ptrDepth int) {
+	base = t
+	for base.Kind() == reflect.Ptr {
+		base = base.Elem()
+		ptrDepth++
+	}
+	return base, ptrDepth
+}
+
+func validateCommonFieldTag(tags *fieldTag, fieldType reflect.Type) (baseType reflect.Type, kind reflect.Kind, err error) {
 	if tags == nil || tags.Ignore {
-		return fieldType.Kind(), nil
+		return fieldType, fieldType.Kind(), nil
 	}
 
-	kind = fieldType.Kind()
-	if kind == reflect.Pointer {
-		kind = fieldType.Elem().Kind()
+	tagCount := 0
+	if tags.File {
+		tagCount++
 	}
+	if tags.BitCount != 0 {
+		tagCount++
+	}
+	if tags.SubBitCount != 0 {
+		tagCount++
+	}
+	if tags.ByteCount != 0 {
+		tagCount++
+	}
+	if tagCount > 1 {
+		return fieldType, fieldType.Kind(), errors.New("conflicting codec tags on field")
+	}
+
+	baseType, _ = unwrapPointerType(fieldType)
+	kind = baseType.Kind()
 
 	if tags.File && kind != reflect.String {
-		return kind, fmt.Errorf("file tag requires string field, got %s", fieldType.Kind())
+		return baseType, kind, fmt.Errorf("file tag requires string field, got %s", fieldType.Kind())
 	}
-	if tags.BitCount != 0 && !isUnsignedIntegerKind(kind) {
-		return kind, fmt.Errorf("bitCount tag requires unsigned integer field, got %s", fieldType.Kind())
+	if tags.BitCount != 0 {
+		if !isUnsignedIntegerKind(kind) {
+			return baseType, kind, fmt.Errorf("bitCount tag requires unsigned integer field, got %s", fieldType.Kind())
+		}
+		if tags.BitCount > baseType.Bits() {
+			return baseType, kind, fmt.Errorf("bitCount %d exceeds %s bit width %d", tags.BitCount, kind, baseType.Bits())
+		}
 	}
 	if tags.SubBitCount != 0 {
 		if kind != reflect.Array && kind != reflect.Slice {
-			return kind, fmt.Errorf("subBitCount tag requires array or slice field, got %s", fieldType.Kind())
+			return baseType, kind, fmt.Errorf("subBitCount tag requires array or slice field, got %s", fieldType.Kind())
 		}
-		elemKind := fieldType.Elem().Kind()
+		elemType := baseType.Elem()
+		elemKind := elemType.Kind()
 		if !isUnsignedIntegerKind(elemKind) {
-			return kind, fmt.Errorf("subBitCount tag requires unsigned integer elements, got %s", fieldType.Elem().Kind())
+			return baseType, kind, fmt.Errorf("subBitCount tag requires unsigned integer elements, got %s", elemKind)
+		}
+		if tags.SubBitCount > elemType.Bits() {
+			return baseType, kind, fmt.Errorf("subBitCount %d exceeds %s bit width %d", tags.SubBitCount, elemKind, elemType.Bits())
 		}
 	}
-	return kind, nil
+	return baseType, kind, nil
 }
 
 func validateEncodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
-	kind, err := validateCommonFieldTag(tags, fieldType)
+	_, kind, err := validateCommonFieldTag(tags, fieldType)
 	if err != nil {
 		return err
 	}
@@ -110,7 +151,7 @@ func validateEncodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
 }
 
 func validateDecodeFieldTag(tags *fieldTag, fieldType reflect.Type) error {
-	kind, err := validateCommonFieldTag(tags, fieldType)
+	_, kind, err := validateCommonFieldTag(tags, fieldType)
 	if err != nil {
 		return err
 	}

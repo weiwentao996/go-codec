@@ -27,12 +27,14 @@ const (
 )
 
 type collectionMeta struct {
-	op collectionOp
+	op       collectionOp
+	elemKind reflect.Kind
 }
 
 type encodeTypeMeta struct {
-	typ    reflect.Type
-	fields []encodeFieldMeta
+	typ     reflect.Type
+	fields  []encodeFieldMeta
+	minSize int
 }
 
 type decodeTypeMeta struct {
@@ -45,22 +47,23 @@ type encodeFieldMeta struct {
 	tags          fieldTag
 	op            fieldOp
 	needsNilCheck bool
+	ptrDepth      int
 	collection    collectionMeta
 }
 
 type decodeFieldMeta struct {
-	index        int
-	tags         fieldTag
-	op           fieldOp
-	needsPtrInit bool
-	collection   collectionMeta
+	index      int
+	tags       fieldTag
+	op         fieldOp
+	ptrDepth   int
+	collection collectionMeta
 }
 
 var encodeTypeMetaCache sync.Map
 var decodeTypeMetaCache sync.Map
 
 func normalizeMetaType(t reflect.Type) reflect.Type {
-	for t != nil && t.Kind() == reflect.Pointer {
+	for t != nil && t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
 	return t
@@ -100,14 +103,24 @@ func buildEncodeTypeMeta(t reflect.Type) (*encodeTypeMeta, error) {
 	}
 
 	fields := make([]encodeFieldMeta, 0, t.NumField())
+	minSize := 0
+	pendingBits := 0
 	for i := 0; i < t.NumField(); i++ {
-		fieldMeta, err := buildEncodeFieldMeta(t.Field(i), i)
+		sf := t.Field(i)
+		if sf.PkgPath != "" {
+			continue
+		}
+		fieldMeta, err := buildEncodeFieldMeta(sf, i)
 		if err != nil {
 			return nil, err
 		}
 		fields = append(fields, fieldMeta)
+		minSize, pendingBits = accumulateMinEncodeSize(minSize, pendingBits, sf.Type, &fieldMeta)
 	}
-	return &encodeTypeMeta{typ: t, fields: fields}, nil
+	if pendingBits > 0 {
+		minSize += (pendingBits + 7) / 8
+	}
+	return &encodeTypeMeta{typ: t, fields: fields, minSize: minSize}, nil
 }
 
 func buildDecodeTypeMeta(t reflect.Type) (*decodeTypeMeta, error) {
@@ -117,7 +130,11 @@ func buildDecodeTypeMeta(t reflect.Type) (*decodeTypeMeta, error) {
 
 	fields := make([]decodeFieldMeta, 0, t.NumField())
 	for i := 0; i < t.NumField(); i++ {
-		fieldMeta, err := buildDecodeFieldMeta(t.Field(i), i)
+		sf := t.Field(i)
+		if sf.PkgPath != "" {
+			continue
+		}
+		fieldMeta, err := buildDecodeFieldMeta(sf, i)
 		if err != nil {
 			return nil, err
 		}
@@ -138,12 +155,14 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 		return encodeFieldMeta{}, err
 	}
 
+	baseType, ptrDepth := unwrapPointerType(field.Type)
 	return encodeFieldMeta{
 		index:         index,
 		tags:          *tags,
-		op:            classifyEncodeFieldOp(field.Type.Kind(), tags),
+		op:            classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
 		needsNilCheck: needsEncodeNilCheck(field.Type.Kind()),
-		collection:    buildEncodeCollectionMeta(field.Type, tags),
+		ptrDepth:      ptrDepth,
+		collection:    buildCollectionMeta(baseType, tags),
 	}, nil
 }
 
@@ -159,16 +178,17 @@ func buildDecodeFieldMeta(field reflect.StructField, index int) (decodeFieldMeta
 		return decodeFieldMeta{}, err
 	}
 
+	baseType, ptrDepth := unwrapPointerType(field.Type)
 	return decodeFieldMeta{
-		index:        index,
-		tags:         *tags,
-		op:           classifyDecodeFieldOp(field.Type.Kind(), tags),
-		needsPtrInit: field.Type.Kind() == reflect.Ptr,
-		collection:   buildDecodeCollectionMeta(field.Type, tags),
+		index:      index,
+		tags:       *tags,
+		op:         classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
+		ptrDepth:   ptrDepth,
+		collection: buildCollectionMeta(baseType, tags),
 	}, nil
 }
 
-func classifyEncodeFieldOp(kind reflect.Kind, tags *fieldTag) fieldOp {
+func classifyFieldOp(fieldKind, baseKind reflect.Kind, tags *fieldTag) fieldOp {
 	switch {
 	case tags.Ignore:
 		return fieldOpIgnore
@@ -176,69 +196,97 @@ func classifyEncodeFieldOp(kind reflect.Kind, tags *fieldTag) fieldOp {
 		return fieldOpFile
 	case tags.BitCount != 0:
 		return fieldOpBitCount
-	case kind == reflect.Struct || kind == reflect.Ptr || kind == reflect.Interface:
-		return fieldOpRecursive
-	case kind == reflect.Array || kind == reflect.Slice:
+	case tags.SubBitCount != 0:
 		return fieldOpSliceOrArray
+	case tags.ByteCount != 0 && baseKind == reflect.String:
+		return fieldOpScalar
+	case baseKind == reflect.Array || baseKind == reflect.Slice:
+		return fieldOpSliceOrArray
+	case fieldKind == reflect.Struct || fieldKind == reflect.Ptr || fieldKind == reflect.Interface:
+		return fieldOpRecursive
 	default:
 		return fieldOpScalar
 	}
 }
 
-func classifyDecodeFieldOp(kind reflect.Kind, tags *fieldTag) fieldOp {
-	switch {
-	case tags.Ignore:
-		return fieldOpIgnore
-	case tags.File:
-		return fieldOpFile
-	case tags.BitCount != 0:
-		return fieldOpBitCount
-	case kind == reflect.Ptr || kind == reflect.Interface:
-		return fieldOpRecursive
-	case kind == reflect.Array || kind == reflect.Slice:
-		return fieldOpSliceOrArray
-	default:
-		return fieldOpScalar
-	}
-}
-
-func buildEncodeCollectionMeta(fieldType reflect.Type, tags *fieldTag) collectionMeta {
+func buildCollectionMeta(fieldType reflect.Type, tags *fieldTag) collectionMeta {
 	if fieldType.Kind() != reflect.Array && fieldType.Kind() != reflect.Slice {
 		return collectionMeta{}
 	}
 
 	elemKind := fieldType.Elem().Kind()
 	switch {
-	case elemKind == reflect.Struct || elemKind == reflect.Array || elemKind == reflect.Slice:
-		return collectionMeta{op: collectionOpRecursive}
+	case elemKind == reflect.Ptr || elemKind == reflect.Interface || elemKind == reflect.Struct || elemKind == reflect.Array || elemKind == reflect.Slice:
+		return collectionMeta{op: collectionOpRecursive, elemKind: elemKind}
 	case tags != nil && tags.SubBitCount != 0:
-		return collectionMeta{op: collectionOpSubBitCount}
+		return collectionMeta{op: collectionOpSubBitCount, elemKind: elemKind}
 	default:
-		return collectionMeta{op: collectionOpScalar}
-	}
-}
-
-func buildDecodeCollectionMeta(fieldType reflect.Type, tags *fieldTag) collectionMeta {
-	if fieldType.Kind() != reflect.Array && fieldType.Kind() != reflect.Slice {
-		return collectionMeta{}
-	}
-
-	elemKind := fieldType.Elem().Kind()
-	switch {
-	case elemKind == reflect.Ptr || elemKind == reflect.Struct || elemKind == reflect.Array || elemKind == reflect.Slice:
-		return collectionMeta{op: collectionOpRecursive}
-	case tags != nil && tags.SubBitCount != 0:
-		return collectionMeta{op: collectionOpSubBitCount}
-	default:
-		return collectionMeta{op: collectionOpScalar}
+		return collectionMeta{op: collectionOpScalar, elemKind: elemKind}
 	}
 }
 
 func needsEncodeNilCheck(kind reflect.Kind) bool {
 	switch kind {
-	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.UnsafePointer, reflect.Interface, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Ptr, reflect.UnsafePointer, reflect.Interface, reflect.Slice:
 		return true
 	default:
 		return false
+	}
+}
+
+func scalarWireSize(kind reflect.Kind) int {
+	switch kind {
+	case reflect.Bool, reflect.Int8, reflect.Uint8:
+		return 1
+	case reflect.Int16, reflect.Uint16:
+		return 2
+	case reflect.Int32, reflect.Uint32, reflect.Float32:
+		return 4
+	case reflect.Int64, reflect.Uint64, reflect.Float64:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func accumulateMinEncodeSize(minSize, pendingBits int, fieldType reflect.Type, meta *encodeFieldMeta) (int, int) {
+	if meta.op == fieldOpIgnore || meta.needsNilCheck {
+		return minSize, pendingBits
+	}
+	switch meta.op {
+	case fieldOpBitCount:
+		pendingBits += meta.tags.BitCount
+		return minSize, pendingBits
+	case fieldOpSliceOrArray:
+		if fieldType.Kind() == reflect.Array {
+			if meta.collection.op == collectionOpSubBitCount {
+				pendingBits += fieldType.Len() * meta.tags.SubBitCount
+				return minSize, pendingBits
+			}
+			if pendingBits > 0 {
+				minSize += (pendingBits + 7) / 8
+				pendingBits = 0
+			}
+			if meta.collection.op == collectionOpScalar {
+				minSize += fieldType.Len() * scalarWireSize(meta.collection.elemKind)
+			}
+		} else if pendingBits > 0 && meta.collection.op != collectionOpSubBitCount {
+			minSize += (pendingBits + 7) / 8
+			pendingBits = 0
+		}
+		return minSize, pendingBits
+	default:
+		if pendingBits > 0 {
+			minSize += (pendingBits + 7) / 8
+			pendingBits = 0
+		}
+		if meta.op == fieldOpScalar {
+			if fieldType.Kind() == reflect.String {
+				minSize += meta.tags.ByteCount
+			} else {
+				minSize += scalarWireSize(fieldType.Kind())
+			}
+		}
+		return minSize, pendingBits
 	}
 }

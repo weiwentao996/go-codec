@@ -130,5 +130,49 @@ func BenchmarkUnmarshalNestedStruct(b *testing.B) {
 		if err := Unmarshal(data, &decoded); err != nil {
 			b.Fatal(err)
 		}
+		if decoded != fixture {
+			b.Fatalf("unexpected decoded value: %+v", decoded)
+		}
+	}
+}
+
+func BenchmarkCodecReuseMarshalStructWithTags(b *testing.B) {
+	c := New(WithByteOrder(BigEndian), WithBitLayout(MSBFirst))
+	fixture := benchmarkTaggedFixture{
+		Prefix: 0x1234,
+		Flags:  [8]uint8{1, 0, 1, 0, 1, 0, 1, 0},
+		A:      5,
+		B:      17,
+		Name:   "codec",
+		Value:  0x01020304,
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Marshal(&fixture); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCodecReuseUnmarshalStructWithTags(b *testing.B) {
+	c := New(WithByteOrder(BigEndian), WithBitLayout(MSBFirst))
+	fixture := benchmarkTaggedFixture{
+		Prefix: 0x1234,
+		Flags:  [8]uint8{1, 0, 1, 0, 1, 0, 1, 0},
+		A:      5,
+		B:      17,
+		Name:   "codec",
+		Value:  0x01020304,
+	}
+	data, err := c.Marshal(&fixture)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var decoded benchmarkTaggedFixture
+		if err := c.Unmarshal(data, &decoded); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

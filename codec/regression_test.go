@@ -1,0 +1,373 @@
+package codec
+
+import (
+	"bytes"
+	"math"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDecodeNonPointerNestedStruct(t *testing.T) {
+	input := benchmarkNestedFixture{
+		Header: 0x01,
+		Left: benchmarkNestedLeaf{
+			Code: 0x1234,
+			Name: "left",
+		},
+		Right: benchmarkNestedLeaf{
+			Code: 0x5678,
+			Name: "rght",
+		},
+		Tail: 0x01020304,
+	}
+
+	data, err := Marshal(input)
+	require.NoError(t, err)
+
+	var decoded benchmarkNestedFixture
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestEncodeAndDecodePointerSliceAndArray(t *testing.T) {
+	type item struct {
+		A uint16
+		B uint8
+	}
+	type container struct {
+		Arr   [2]*item
+		Slice []*item `decode:"byteCount:3"`
+	}
+
+	input := container{
+		Arr:   [2]*item{{A: 0x1122, B: 0x33}, {A: 0x4455, B: 0x66}},
+		Slice: []*item{{A: 0x7788, B: 0x99}, {A: 0xAABB, B: 0xCC}},
+	}
+
+	data, err := Marshal(input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC}, data)
+
+	var decoded container
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestMultiByteBitFieldAllByteOrderAndBitLayoutCombinations(t *testing.T) {
+	type multiBitStruct struct {
+		Flag     uint8  `encode:"bitCount:1" decode:"bitCount:1"`
+		Mode     uint8  `encode:"bitCount:1" decode:"bitCount:1"`
+		Reserved uint16 `encode:"bitCount:14" decode:"bitCount:14"`
+		Wide     uint32 `encode:"bitCount:20" decode:"bitCount:20"`
+		Tail     uint8  `encode:"bitCount:4" decode:"bitCount:4"`
+		Scalar   uint16
+	}
+
+	input := multiBitStruct{
+		Flag:     1,
+		Mode:     0,
+		Reserved: 0x15A3,
+		Wide:     0xABCDE,
+		Tail:     0x09,
+		Scalar:   0x1234,
+	}
+
+	combos := []struct {
+		name   string
+		order  ByteOrderMode
+		layout BitLayoutMode
+	}{
+		{"BigEndian+MSBFirst", BigEndian, MSBFirst},
+		{"BigEndian+LSBFirst", BigEndian, LSBFirst},
+		{"LittleEndian+MSBFirst", LittleEndian, MSBFirst},
+		{"LittleEndian+LSBFirst", LittleEndian, LSBFirst},
+	}
+
+	for _, tc := range combos {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := Marshal(input, WithByteOrder(tc.order), WithBitLayout(tc.layout))
+			require.NoError(t, err)
+			assert.Len(t, data, 7) // (1+1+14+20+4)/8 = 5 bytes + 2 bytes Scalar
+
+			var decoded multiBitStruct
+			err = Unmarshal(data, &decoded, WithByteOrder(tc.order), WithBitLayout(tc.layout))
+			require.NoError(t, err)
+			assert.Equal(t, input, decoded)
+		})
+	}
+}
+
+func TestUintBitFieldRoundTrip(t *testing.T) {
+	type uintBitStruct struct {
+		A uint `encode:"bitCount:5" decode:"bitCount:5"`
+		B uint `encode:"bitCount:3" decode:"bitCount:3"`
+	}
+	input := uintBitStruct{A: 21, B: 5}
+	data, err := Marshal(input)
+	require.NoError(t, err)
+
+	var decoded uintBitStruct
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestDecodePreallocatedSliceWithZeroLenAndNonZeroCap(t *testing.T) {
+	type sliceHolder struct {
+		Values []uint16
+	}
+	decoded := sliceHolder{Values: make([]uint16, 0, 2)}
+	err := Unmarshal([]byte{0x12, 0x34, 0x56, 0x78}, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, []uint16{0x1234, 0x5678}, decoded.Values)
+}
+
+func TestDecodeZeroSizedSliceReturnsErrorInsteadOfPanic(t *testing.T) {
+	type empty struct{}
+	type holder struct {
+		Items []empty
+	}
+	var decoded holder
+	err := Unmarshal([]byte{0x01, 0x02}, &decoded)
+	assert.Error(t, err)
+}
+
+func TestDecodeSubBitCountSliceInfersBitLength(t *testing.T) {
+	type holder struct {
+		Flags []uint8 `encode:"subBitCount:1" decode:"subBitCount:1"`
+	}
+	input := holder{Flags: []uint8{1, 0, 1, 0, 1, 0, 1, 0}}
+	data, err := Marshal(input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xAA}, data)
+
+	var decoded holder
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input.Flags, decoded.Flags)
+}
+
+func TestPointerFieldsWithTags(t *testing.T) {
+	type ptrTagged struct {
+		A     *uint8    `encode:"bitCount:3" decode:"bitCount:3"`
+		B     *uint8    `encode:"bitCount:5" decode:"bitCount:5"`
+		Flags *[8]uint8 `encode:"subBitCount:1" decode:"subBitCount:1"`
+		Name  *string   `encode:"byteCount:6" decode:"byteCount:6"`
+		Path  *string   `encode:"file" decode:"file"`
+	}
+
+	a, b := uint8(5), uint8(17)
+	flags := [8]uint8{1, 0, 1, 0, 1, 0, 1, 0}
+	name := "hello"
+	path := "input.bin"
+
+	input := ptrTagged{A: &a, B: &b, Flags: &flags, Name: &name, Path: &path}
+	data, err := Marshal(input, WithFileReader(func(p string) ([]byte, error) {
+		assert.Equal(t, "input.bin", p)
+		return []byte{0xDE, 0xAD}, nil
+	}))
+	require.NoError(t, err)
+
+	var decoded ptrTagged
+	err = Unmarshal(data, &decoded, WithFileWriter(func(typeName string, payload []byte) (string, error) {
+		assert.Equal(t, "ptrTagged", typeName)
+		assert.Equal(t, []byte{0xDE, 0xAD}, payload)
+		return "saved.bin", nil
+	}))
+	require.NoError(t, err)
+	require.NotNil(t, decoded.A)
+	require.NotNil(t, decoded.B)
+	require.NotNil(t, decoded.Flags)
+	require.NotNil(t, decoded.Name)
+	require.NotNil(t, decoded.Path)
+	assert.Equal(t, uint8(5), *decoded.A)
+	assert.Equal(t, uint8(17), *decoded.B)
+	assert.Equal(t, flags, *decoded.Flags)
+	assert.Equal(t, "hello", *decoded.Name)
+	assert.Equal(t, "saved.bin", *decoded.Path)
+}
+
+func TestBitFieldFlushedBeforeFileField(t *testing.T) {
+	type bitThenFile struct {
+		A    uint8  `encode:"bitCount:3" decode:"bitCount:3"`
+		Path string `encode:"file" decode:"file"`
+	}
+	data, err := Marshal(bitThenFile{A: 5, Path: "f"}, WithFileReader(func(string) ([]byte, error) {
+		return []byte{0x11, 0x22}, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xA0, 0x11, 0x22}, data)
+
+	var decoded bitThenFile
+	var captured []byte
+	buf := bytes.NewBuffer(data)
+	err = Decode(buf, &decoded, WithFileWriter(func(_ string, payload []byte) (string, error) {
+		captured = payload
+		return "out", nil
+	}))
+	require.NoError(t, err)
+	// Writing into buf after Decode must not mutate captured file payload.
+	buf.Write([]byte{0xFF, 0xFF})
+	assert.Equal(t, uint8(5), decoded.A)
+	assert.Equal(t, "out", decoded.Path)
+	assert.Equal(t, []byte{0x11, 0x22}, captured)
+}
+
+func TestBitCountAndSubBitCountSymmetry(t *testing.T) {
+	type bitThenSubBit struct {
+		A     uint8    `encode:"bitCount:3" decode:"bitCount:3"`
+		Flags [5]uint8 `encode:"subBitCount:1" decode:"subBitCount:1"`
+	}
+	input := bitThenSubBit{A: 5, Flags: [5]uint8{1, 0, 1, 0, 1}}
+	data, err := Marshal(input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0b10110101}, data)
+
+	var decoded bitThenSubBit
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, input, decoded)
+}
+
+func TestStringExceedingByteCountReturnsError(t *testing.T) {
+	_, err := Marshal(fixedStringEncodeFixture{Name: "123456"})
+	assert.Error(t, err)
+}
+
+func TestDecodePointerSliceWithoutByteCountReturnsError(t *testing.T) {
+	type item struct {
+		A uint16
+	}
+	type holder struct {
+		Items []*item
+	}
+	var decoded holder
+	err := Unmarshal([]byte{0x01, 0x02, 0x03, 0x04}, &decoded)
+	assert.Error(t, err)
+}
+
+func TestNaNHandlingDefaultVsNaNToZeroOption(t *testing.T) {
+	type floatFixture struct {
+		F32 float32
+		F64 float64
+		Arr [2]float32
+	}
+	input := floatFixture{
+		F32: float32(math.NaN()),
+		F64: math.NaN(),
+		Arr: [2]float32{1.5, float32(math.NaN())},
+	}
+
+	data, err := Marshal(input)
+	require.NoError(t, err)
+
+	var preserved floatFixture
+	err = Unmarshal(data, &preserved)
+	require.NoError(t, err)
+	assert.True(t, math.IsNaN(float64(preserved.F32)))
+	assert.True(t, math.IsNaN(preserved.F64))
+	assert.Equal(t, float32(1.5), preserved.Arr[0])
+	assert.True(t, math.IsNaN(float64(preserved.Arr[1])))
+
+	var zeroed floatFixture
+	err = Unmarshal(data, &zeroed, WithNaNToZero(true))
+	require.NoError(t, err)
+	assert.Equal(t, float32(0), zeroed.F32)
+	assert.Equal(t, float64(0), zeroed.F64)
+	assert.Equal(t, float32(1.5), zeroed.Arr[0])
+	assert.Equal(t, float32(0), zeroed.Arr[1])
+}
+
+func TestUnexportedFieldsAreSkippedSafely(t *testing.T) {
+	type withUnexported struct {
+		Visible uint16
+		hidden  uint16
+		ptr     *uint8
+	}
+	input := withUnexported{Visible: 0x1234, hidden: 0x9999}
+	data, err := Marshal(input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x12, 0x34}, data)
+
+	var decoded withUnexported
+	err = Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0x1234), decoded.Visible)
+	assert.Equal(t, uint16(0), decoded.hidden)
+	assert.Nil(t, decoded.ptr)
+}
+
+func TestUnmarshalNonPointerReturnsErrorInsteadOfPanic(t *testing.T) {
+	var target endianFixture
+	err := Unmarshal([]byte{0x12, 0x34, 0x01, 0x02, 0x03, 0x04}, target)
+	assert.Error(t, err)
+}
+
+func TestMarshalDoesNotMutateNilPointerArgument(t *testing.T) {
+	var p *endianFixture
+	_, err := Marshal(&p)
+	assert.Error(t, err)
+	assert.Nil(t, p)
+}
+
+func TestTagValidationRejectsNegativeZeroUnknownOverflowAndConflicts(t *testing.T) {
+	type negTag struct {
+		A uint8 `encode:"bitCount:-3"`
+	}
+	type zeroTag struct {
+		A uint8 `encode:"bitCount:0"`
+	}
+	type overflowTag struct {
+		A uint8 `decode:"bitCount:9"`
+	}
+	type unknownTag struct {
+		A uint8 `encode:"bitcount:3"`
+	}
+	type conflictTag struct {
+		A string `encode:"file,byteCount:4"`
+	}
+	type unsupportedField struct {
+		A int
+	}
+
+	_, err := Marshal(negTag{A: 1})
+	assert.Error(t, err)
+
+	_, err = Marshal(zeroTag{A: 1})
+	assert.Error(t, err)
+
+	var o overflowTag
+	err = Unmarshal([]byte{0xFF, 0xFF}, &o)
+	assert.Error(t, err)
+
+	_, err = Marshal(unknownTag{A: 1})
+	assert.Error(t, err)
+
+	_, err = Marshal(conflictTag{A: "x"})
+	assert.Error(t, err)
+
+	_, err = Marshal(unsupportedField{A: 1})
+	assert.Error(t, err)
+}
+
+func TestReusableCodecInstance(t *testing.T) {
+	c := New(WithByteOrder(LittleEndian), WithBitLayout(LSBFirst))
+	input := mixedBitFieldEncodeFixture{Prefix: 0x12, A: 5, B: 2, C: 3, Suffix: 0x34}
+
+	data, err := c.Marshal(input)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x12, 0xD5, 0x34}, data)
+
+	var decoded mixedBitFieldDecodeFixture
+	err = c.Unmarshal(data, &decoded)
+	require.NoError(t, err)
+	assert.Equal(t, uint8(0x12), decoded.Prefix)
+	assert.Equal(t, uint8(5), decoded.A)
+	assert.Equal(t, uint8(2), decoded.B)
+	assert.Equal(t, uint8(3), decoded.C)
+	assert.Equal(t, uint8(0x34), decoded.Suffix)
+}

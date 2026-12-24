@@ -6,170 +6,151 @@ import (
 	"reflect"
 )
 
-type bitBuffer struct {
-	buf *bytes.Buffer
+type bitEncoder struct {
+	buf    *bytes.Buffer
+	layout BitLayoutMode
+	cur    byte
+	nbits  uint8
 }
 
-func newBitBuffer() *bitBuffer {
-	return &bitBuffer{buf: bytes.NewBuffer(nil)}
+func makeBitEncoder(buf *bytes.Buffer, layout BitLayoutMode) bitEncoder {
+	return bitEncoder{buf: buf, layout: layout}
 }
 
-func (bb *bitBuffer) reset() {
-	bb.buf.Reset()
-}
-
-func (bb *bitBuffer) write(b bool) {
-	if b {
-		bb.buf.WriteByte(1)
-	} else {
-		bb.buf.WriteByte(0)
+func (e *bitEncoder) writeValueBits(v reflect.Value, bitCount int) error {
+	if !isUnsignedIntegerKind(v.Kind()) {
+		return fmt.Errorf("bitCount tag requires unsigned integer field, got %s", v.Kind())
 	}
-}
-
-func (bb *bitBuffer) bytes(layout BitLayoutMode) []byte {
-	data := bb.buf.Bytes()
-	length := (len(data) + 7) / 8
-	result := make([]byte, length)
-	for i, datum := range data {
-		index := i / 8
-		var offset int
-		if layout == LSBFirstLowToHigh {
-			offset = i % 8
-		} else {
-			offset = 7 - i%8
-		}
-		result[index] = datum<<offset | result[index]
+	if bitCount <= 0 || bitCount > v.Type().Bits() {
+		return fmt.Errorf("encode bitCount %d exceeds field size %d", bitCount, v.Type().Bits())
 	}
-	return result
+	return e.writeUintBits(v.Uint(), bitCount)
 }
 
-func bytesToBits(data []byte, layout BitLayoutMode) []bool {
-	bits := make([]bool, 0, len(data)*8)
-	if layout == LSBFirstLowToHigh {
-		for i := 0; i < len(data); i++ {
-			for j := 0; j < 8; j++ {
-				bit := (data[i] >> uint(j)) & 1
-				bits = append(bits, bit == 1)
+func (e *bitEncoder) writeUintBits(val uint64, bitCount int) error {
+	if e.layout == LSBFirst {
+		for rem := bitCount; rem > 0; {
+			space := 8 - int(e.nbits)
+			take := rem
+			if take > space {
+				take = space
+			}
+			mask := byte((uint16(1) << uint(take)) - 1)
+			chunk := byte(val) & mask
+			e.cur |= chunk << e.nbits
+			val >>= uint(take)
+			e.nbits += uint8(take)
+			rem -= take
+			if e.nbits == 8 {
+				if err := e.buf.WriteByte(e.cur); err != nil {
+					return err
+				}
+				e.cur = 0
+				e.nbits = 0
 			}
 		}
-		return bits
-	}
-
-	for i := len(data) - 1; i >= 0; i-- {
-		for j := 0; j < 8; j++ {
-			bit := (data[i] >> uint(j)) & 1
-			bits = append(bits, bit == 1)
-		}
-	}
-	return bits
-}
-
-func encodeBitField(writeData *bitBuffer, bs []bool, size int, layout BitLayoutMode) {
-	if layout == LSBFirstLowToHigh {
-		for i := 0; i < size; i++ {
-			writeData.write(bs[i])
-		}
-		return
-	}
-
-	for i := 0; i < size; i++ {
-		writeData.write(bs[len(bs)-1-i])
-	}
-}
-
-func decodeBitField(data []byte, offset, size int, layout BitLayoutMode) (result uint64, index int) {
-	if layout == LSBFirstLowToHigh {
-		for i := 0; i < size; i++ {
-			byteIndex := offset / 8
-			currentByte := data[byteIndex]
-			currentBit := (currentByte >> (offset % 8)) & 1
-			result = result | uint64(currentBit)<<i
-			offset++
-		}
-		return result, offset
-	}
-
-	for i := size - 1; i >= 0; i-- {
-		byteIndex := offset / 8
-		currentByte := data[byteIndex]
-		currentBit := (currentByte >> (7 - (offset % 8))) & 1
-		result = result | uint64(currentBit)<<i
-		offset++
-	}
-	return result, offset
-}
-
-type bitEncoder struct {
-	buf     *bytes.Buffer
-	pending *bitBuffer
-	layout  BitLayoutMode
-}
-
-func newBitEncoder(buf *bytes.Buffer, layout BitLayoutMode) *bitEncoder {
-	return &bitEncoder{buf: buf, pending: newBitBuffer(), layout: layout}
-}
-
-func (e *bitEncoder) writeValueBits(v reflect.Value, bitCount int, cfg Config) error {
-	tmp := new(bytes.Buffer)
-	if err := encodeValue(tmp, v, nil, cfg); err != nil {
-		return err
-	}
-	dataBits := bytesToBits(tmp.Bytes(), e.layout)
-	if len(dataBits) < bitCount {
-		return fmt.Errorf("encode bitCount %d exceeds field size %d", bitCount, len(dataBits))
-	}
-	encodeBitField(e.pending, dataBits[:bitCount], bitCount, e.layout)
-	return e.flushFullBytes()
-}
-
-func (e *bitEncoder) flushFullBytes() error {
-	if e.pending.buf.Len() == 0 || e.pending.buf.Len()%8 != 0 {
 		return nil
 	}
-	if _, err := e.buf.Write(e.pending.bytes(e.layout)); err != nil {
-		return err
+
+	for rem := bitCount; rem > 0; {
+		space := 8 - int(e.nbits)
+		take := rem
+		if take > space {
+			take = space
+		}
+		shift := rem - take
+		mask := byte((uint16(1) << uint(take)) - 1)
+		chunk := byte(val>>uint(shift)) & mask
+		e.cur |= chunk << uint(space-take)
+		e.nbits += uint8(take)
+		rem -= take
+		if e.nbits == 8 {
+			if err := e.buf.WriteByte(e.cur); err != nil {
+				return err
+			}
+			e.cur = 0
+			e.nbits = 0
+		}
 	}
-	e.pending.reset()
 	return nil
 }
 
 func (e *bitEncoder) flushPending() error {
-	if e.pending.buf.Len() == 0 {
+	if e.nbits == 0 {
 		return nil
 	}
-	if _, err := e.buf.Write(e.pending.bytes(e.layout)); err != nil {
-		return err
-	}
-	e.pending.reset()
-	return nil
+	err := e.buf.WriteByte(e.cur)
+	e.cur = 0
+	e.nbits = 0
+	return err
 }
 
 type bitDecoder struct {
-	buf          *bytes.Buffer
-	currentBytes []byte
-	index        int
-	layout       BitLayoutMode
+	buf    *bytes.Buffer
+	layout BitLayoutMode
+	cur    byte
+	avail  uint8
 }
 
-func newBitDecoder(buf *bytes.Buffer, layout BitLayoutMode) *bitDecoder {
-	return &bitDecoder{buf: buf, layout: layout}
+func makeBitDecoder(buf *bytes.Buffer, layout BitLayoutMode) bitDecoder {
+	return bitDecoder{buf: buf, layout: layout}
 }
 
 func (d *bitDecoder) readBits(bitCount int) (uint64, error) {
-	for (d.index + bitCount) > len(d.currentBytes)*8 {
-		readByte, err := d.buf.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		d.currentBytes = append(d.currentBytes, readByte)
+	if bitCount <= 0 || bitCount > 64 {
+		return 0, fmt.Errorf("invalid bitCount %d", bitCount)
 	}
-	result, newIndex := decodeBitField(d.currentBytes, d.index, bitCount, d.layout)
-	d.index = newIndex
+
+	var result uint64
+	if d.layout == LSBFirst {
+		outShift := 0
+		for rem := bitCount; rem > 0; {
+			if d.avail == 0 {
+				b, err := d.buf.ReadByte()
+				if err != nil {
+					return 0, err
+				}
+				d.cur = b
+				d.avail = 8
+			}
+			take := rem
+			if take > int(d.avail) {
+				take = int(d.avail)
+			}
+			mask := byte((uint16(1) << uint(take)) - 1)
+			chunk := d.cur & mask
+			result |= uint64(chunk) << uint(outShift)
+			d.cur >>= uint(take)
+			d.avail -= uint8(take)
+			outShift += take
+			rem -= take
+		}
+		return result, nil
+	}
+
+	for rem := bitCount; rem > 0; {
+		if d.avail == 0 {
+			b, err := d.buf.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			d.cur = b
+			d.avail = 8
+		}
+		take := rem
+		if take > int(d.avail) {
+			take = int(d.avail)
+		}
+		chunk := d.cur >> uint(8-take)
+		result = (result << uint(take)) | uint64(chunk)
+		d.cur <<= uint(take)
+		d.avail -= uint8(take)
+		rem -= take
+	}
 	return result, nil
 }
 
 func (d *bitDecoder) alignToByte() {
-	if d.index%8 != 0 {
-		d.index = ((d.index + 7) / 8) * 8
-	}
+	d.cur = 0
+	d.avail = 0
 }
