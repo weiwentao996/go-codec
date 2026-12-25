@@ -97,6 +97,9 @@ func decodeStructWithMeta(r *byteReader, vv reflect.Value, meta *decodeTypeMeta,
 		if fieldMeta.op == fieldOpIgnore {
 			continue
 		}
+		if fieldMeta.cond != nil && !fieldMeta.cond.eval(vv) {
+			continue
+		}
 
 		fieldValue := vv.Field(fieldMeta.index)
 		switch fieldMeta.op {

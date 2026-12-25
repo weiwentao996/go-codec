@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -43,6 +45,54 @@ type decodeTypeMeta struct {
 	fields []decodeFieldMeta
 }
 
+type condOp uint8
+
+const (
+	condOpNone condOp = iota
+	condOpEq
+	condOpNeq
+)
+
+type condStep struct {
+	index    int
+	ptrDepth int
+}
+
+type fieldCondition struct {
+	steps    []condStep
+	op       condOp
+	isBool   bool
+	isSigned bool
+	boolVal  bool
+	intVal   int64
+	uintVal  uint64
+}
+
+func (c *fieldCondition) eval(structVal reflect.Value) bool {
+	cur := structVal
+	for _, step := range c.steps {
+		cur = cur.Field(step.index)
+		var isNil bool
+		cur, isNil = derefFieldForEncode(cur, step.ptrDepth)
+		if isNil {
+			return false
+		}
+	}
+	var equal bool
+	switch {
+	case c.isBool:
+		equal = cur.Bool() == c.boolVal
+	case c.isSigned:
+		equal = cur.Int() == c.intVal
+	default:
+		equal = cur.Uint() == c.uintVal
+	}
+	if c.op == condOpNeq {
+		return !equal
+	}
+	return equal
+}
+
 type encodeFieldMeta struct {
 	index         int
 	name          string
@@ -50,6 +100,7 @@ type encodeFieldMeta struct {
 	op            fieldOp
 	needsNilCheck bool
 	ptrDepth      int
+	cond          *fieldCondition
 	collection    collectionMeta
 }
 
@@ -61,6 +112,7 @@ type decodeFieldMeta struct {
 	ptrDepth     int
 	lenFromIndex int // -1 when unused
 	lenFromPtr   int // pointer depth of lenFrom field
+	cond         *fieldCondition
 	collection   collectionMeta
 }
 
@@ -115,7 +167,7 @@ func buildEncodeTypeMeta(t reflect.Type) (*encodeTypeMeta, error) {
 		if sf.PkgPath != "" {
 			continue
 		}
-		fieldMeta, err := buildEncodeFieldMeta(sf, i)
+		fieldMeta, err := buildEncodeFieldMeta(t, sf, i)
 		if err != nil {
 			return nil, err
 		}
@@ -148,7 +200,7 @@ func buildDecodeTypeMeta(t reflect.Type) (*decodeTypeMeta, error) {
 	return &decodeTypeMeta{typ: t, fields: fields}, nil
 }
 
-func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta, error) {
+func buildEncodeFieldMeta(structType reflect.Type, field reflect.StructField, index int) (encodeFieldMeta, error) {
 	tags, err := parseEncodeTag(field.Tag)
 	if err != nil {
 		return encodeFieldMeta{}, err
@@ -160,6 +212,14 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 		return encodeFieldMeta{}, err
 	}
 
+	var cond *fieldCondition
+	if tags.IfExpr != "" {
+		cond, err = resolveFieldCondition(structType, index, tags.IfExpr)
+		if err != nil {
+			return encodeFieldMeta{}, err
+		}
+	}
+
 	baseType, ptrDepth := unwrapPointerType(field.Type)
 	return encodeFieldMeta{
 		index:         index,
@@ -168,6 +228,7 @@ func buildEncodeFieldMeta(field reflect.StructField, index int) (encodeFieldMeta
 		op:            classifyFieldOp(field.Type.Kind(), baseType.Kind(), tags),
 		needsNilCheck: needsEncodeNilCheck(field.Type.Kind()),
 		ptrDepth:      ptrDepth,
+		cond:          cond,
 		collection:    buildCollectionMeta(baseType, tags),
 	}, nil
 }
@@ -187,8 +248,15 @@ func buildDecodeFieldMeta(structType reflect.Type, field reflect.StructField, in
 	lenFromIndex := -1
 	lenFromPtr := 0
 	if tags.LenFrom != "" {
-		var err error
 		lenFromIndex, lenFromPtr, err = resolveLenFromField(structType, index, tags.LenFrom)
+		if err != nil {
+			return decodeFieldMeta{}, err
+		}
+	}
+
+	var cond *fieldCondition
+	if tags.IfExpr != "" {
+		cond, err = resolveFieldCondition(structType, index, tags.IfExpr)
 		if err != nil {
 			return decodeFieldMeta{}, err
 		}
@@ -203,8 +271,89 @@ func buildDecodeFieldMeta(structType reflect.Type, field reflect.StructField, in
 		ptrDepth:     ptrDepth,
 		lenFromIndex: lenFromIndex,
 		lenFromPtr:   lenFromPtr,
+		cond:         cond,
 		collection:   buildCollectionMeta(baseType, tags),
 	}, nil
+}
+
+func resolveFieldCondition(structType reflect.Type, currentIndex int, expr string) (*fieldCondition, error) {
+	var op condOp
+	var lhs, rhs string
+	if idx := strings.Index(expr, "=="); idx >= 0 {
+		op = condOpEq
+		lhs = strings.TrimSpace(expr[:idx])
+		rhs = strings.TrimSpace(expr[idx+2:])
+	} else if idx := strings.Index(expr, "!="); idx >= 0 {
+		op = condOpNeq
+		lhs = strings.TrimSpace(expr[:idx])
+		rhs = strings.TrimSpace(expr[idx+2:])
+	} else {
+		return nil, fmt.Errorf("invalid if condition %q: expected Field==Value or Field!=Value", expr)
+	}
+	if lhs == "" || rhs == "" {
+		return nil, fmt.Errorf("invalid if condition %q: expected Field==Value or Field!=Value", expr)
+	}
+
+	parts := strings.Split(lhs, ".")
+	steps := make([]condStep, 0, len(parts))
+	curType := structType
+
+	for depth, part := range parts {
+		if part == "" {
+			return nil, fmt.Errorf("invalid if condition %q: empty field segment", expr)
+		}
+		limit := curType.NumField()
+		if depth == 0 {
+			limit = currentIndex
+		}
+		found := false
+		for i := 0; i < limit; i++ {
+			sf := curType.Field(i)
+			if sf.PkgPath != "" || sf.Name != part {
+				continue
+			}
+			baseType, ptrDepth := unwrapPointerType(sf.Type)
+			steps = append(steps, condStep{index: i, ptrDepth: ptrDepth})
+			curType = baseType
+			found = true
+			break
+		}
+		if !found {
+			if depth == 0 {
+				return nil, fmt.Errorf("if condition field %q must reference a preceding exported field", part)
+			}
+			return nil, fmt.Errorf("if condition field %q not found in %s", part, curType.Name())
+		}
+		if depth < len(parts)-1 && curType.Kind() != reflect.Struct {
+			return nil, fmt.Errorf("if condition segment %q is not a struct", part)
+		}
+	}
+
+	cond := &fieldCondition{steps: steps, op: op}
+	switch curType.Kind() {
+	case reflect.Bool:
+		if rhs != "true" && rhs != "false" {
+			return nil, fmt.Errorf("if condition on bool field %q requires true or false, got %q", lhs, rhs)
+		}
+		cond.isBool = true
+		cond.boolVal = rhs == "true"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v, err := strconv.ParseInt(rhs, 0, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid if condition value %q for %s: %w", rhs, curType.Kind(), err)
+		}
+		cond.isSigned = true
+		cond.intVal = v
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v, err := strconv.ParseUint(rhs, 0, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid if condition value %q for %s: %w", rhs, curType.Kind(), err)
+		}
+		cond.uintVal = v
+	default:
+		return nil, fmt.Errorf("if condition field %q must be integer or bool, got %s", lhs, curType.Kind())
+	}
+	return cond, nil
 }
 
 func resolveLenFromField(structType reflect.Type, currentIndex int, refName string) (int, int, error) {
@@ -284,7 +433,7 @@ func scalarWireSize(kind reflect.Kind) int {
 }
 
 func accumulateMinEncodeSize(minSize, pendingBits int, fieldType reflect.Type, meta *encodeFieldMeta) (int, int) {
-	if meta.op == fieldOpIgnore || meta.needsNilCheck {
+	if meta.op == fieldOpIgnore || meta.needsNilCheck || meta.cond != nil {
 		return minSize, pendingBits
 	}
 	switch meta.op {

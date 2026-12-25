@@ -33,6 +33,7 @@ type fieldTag struct {
 	ByteOrder   byteOrderOverride
 	BitLayout   bitLayoutOverride
 	LenFrom     string
+	IfExpr      string
 }
 
 func (t fieldTag) resolveByteOrder(base ByteOrderMode) ByteOrderMode {
@@ -126,6 +127,15 @@ func parseTag(tag reflect.StructTag, tagName string) (*fieldTag, error) {
 				return nil, errors.New("parse tag fail")
 			}
 			result.LenFrom = ref
+		case strings.HasPrefix(value, "if:"):
+			expr := strings.TrimSpace(strings.TrimPrefix(value, "if:"))
+			if expr == "" {
+				return nil, errors.New("parse tag fail")
+			}
+			if result.IfExpr != "" {
+				return nil, errors.New("duplicate if tag on field")
+			}
+			result.IfExpr = expr
 		default:
 			return nil, fmt.Errorf("unknown %s tag option %q", tagName, value)
 		}

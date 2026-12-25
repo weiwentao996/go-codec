@@ -8,7 +8,7 @@ A lightweight, general-purpose binary struct codec for Go.
 
 - Reflection-based `Marshal`, `MarshalAppend` (zero-alloc buffer reuse), `Unmarshal`, and streaming `Decode`
 - Reusable `Codec` instances (`codec.New(opts...)`)
-- `encode` / `decode` struct tags: `-`, `bitCount:N`, `subBitCount:N`, `byteCount:N`, `lenFrom:Field`, `be`/`le`, `msb`/`lsb`, `file`
+- `encode` / `decode` struct tags: `-`, `bitCount:N`, `subBitCount:N`, `byteCount:N`, `lenFrom:Field`, `if:Field==Val` / `if:Field!=Val`, `be`/`le`, `msb`/`lsb`, `file`
 - Global and per-field scalar byte order (`BigEndian` / `LittleEndian`) and bitfield packing (`MSBFirst` / `LSBFirst`)
 - Fixed-length string encoding/decoding (default trim or C-style NUL-terminated via `WithCString`)
 - Optional `NaN`-to-zero float decoding (`WithNaNToZero`) and trailing-byte rejection (`WithDisallowTrailingBytes`)
@@ -69,6 +69,7 @@ Supported `encode` and `decode` tag options (comma-separated):
   - on `string`: fixed byte width (encode right-pads with `\x00` and errors if `len(s) > N`)
   - on decode `slice` / `array`: element byte stride used to infer slice length from remaining bytes
 - `lenFrom:Field`: (decode slice only) read element count from a preceding exported integer field in the same struct
+- `if:Field==Val` / `if:Field!=Val`: conditionally encode/decode the field only when a preceding exported integer or bool field (supports dotted nested paths like `Header.Mode==1`) matches; otherwise skip it
 - `be` / `le`: per-field byte order override
 - `msb` / `lsb`: per-field bitfield layout override
 - `file`: delegate payload read/write to `FileReader` / `FileWriter` hooks

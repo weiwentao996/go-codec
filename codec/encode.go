@@ -95,6 +95,9 @@ func encodeStructWithMeta(w *byteWriter, vv reflect.Value, meta *encodeTypeMeta,
 		if fieldMeta.op == fieldOpIgnore {
 			continue
 		}
+		if fieldMeta.cond != nil && !fieldMeta.cond.eval(vv) {
+			continue
+		}
 
 		fieldValue := vv.Field(fieldMeta.index)
 		if fieldMeta.needsNilCheck && fieldValue.IsNil() {

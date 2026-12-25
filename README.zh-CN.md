@@ -8,7 +8,7 @@
 
 - 基于反射的 `Marshal`、`MarshalAppend`（复用缓冲 0 分配）、`Unmarshal` 及流式 `Decode`
 - 可复用的 `Codec` 实例（`codec.New(opts...)`）
-- `encode` / `decode` 结构体标签：`-`、`bitCount:N`、`subBitCount:N`、`byteCount:N`、`lenFrom:Field`、`be`/`le`、`msb`/`lsb`、`file`
+- `encode` / `decode` 结构体标签：`-`、`bitCount:N`、`subBitCount:N`、`byteCount:N`、`lenFrom:Field`、`if:Field==Val` / `if:Field!=Val`、`be`/`le`、`msb`/`lsb`、`file`
 - 全局与字段级标量字节序（`BigEndian` / `LittleEndian`）及位域方向（`MSBFirst` / `LSBFirst`）
 - 定长字符串编解码（支持默认空白裁剪与 `WithCString` C 风格 `\x00` 截断）
 - 可选浮点 `NaN` 转 `0`（`WithNaNToZero`）与多余尾字节校验（`WithDisallowTrailingBytes`）
@@ -69,6 +69,7 @@ err = codec.Decode(buf, &body)
   - 用于 `string`：固定字节宽度（编码右侧补 `\x00`，超出 `N` 字节返回错误）
   - 用于解码 `slice` / `array`：按每元素 `N` 字节从剩余缓冲推断切片长度
 - `lenFrom:Field`：（仅解码切片）从同一结构体中前置的已导出整数字段读取切片元素个数
+- `if:Field==Val` / `if:Field!=Val`：仅当前置已导出整数或布尔字段满足条件时编解码该字段（支持嵌套路径如 `Header.Mode==1`），不满足则跳过
 - `be` / `le`：字段级大端/小端字节序覆盖
 - `msb` / `lsb`：字段级高位优先/低位优先位域方向覆盖
 - `file`：通过 `FileReader` / `FileWriter` 钩子读写文件内容

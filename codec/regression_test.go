@@ -520,3 +520,162 @@ func TestWithDisallowTrailingBytes(t *testing.T) {
 	err = Unmarshal([]byte{0x12, 0x34, 0x01, 0x02, 0x03, 0x04}, &decoded, WithDisallowTrailingBytes(true))
 	assert.NoError(t, err)
 }
+
+func TestConditionalFieldsEncodeAndDecode(t *testing.T) {
+	type releaseCfg struct {
+		A uint16
+	}
+	type testCfg struct {
+		B uint32
+	}
+	type header struct {
+		TestMode uint8 `encode:"bitCount:1" decode:"bitCount:1"`
+		Reserved uint8 `encode:"bitCount:7" decode:"bitCount:7"`
+	}
+	type packet struct {
+		Header   *header
+		Release  *releaseCfg `encode:"if:Header.TestMode==0" decode:"if:Header.TestMode==0"`
+		Test     *testCfg    `encode:"if:Header.TestMode==1" decode:"if:Header.TestMode==1"`
+		HasCRC   bool
+		CRC      uint16 `encode:"if:HasCRC==true,le" decode:"if:HasCRC==true,le"`
+		Signed   int8
+		Extra    uint8  `encode:"if:Signed==-1" decode:"if:Signed==-1"`
+		PayLen   uint8
+		Payload  []byte `encode:"if:PayLen!=0" decode:"lenFrom:PayLen,if:PayLen!=0"`
+		Tail     uint8
+	}
+
+	// Case 1: TestMode=0, HasCRC=true, Signed=-1, PayLen=2
+	p1 := packet{
+		Header:  &header{TestMode: 0, Reserved: 0x15},
+		Release: &releaseCfg{A: 0x1234},
+		Test:    &testCfg{B: 0xDEADBEEF}, // must be skipped because TestMode==0
+		HasCRC:  true,
+		CRC:     0xABCD,
+		Signed:  -1,
+		Extra:   0x77,
+		PayLen:  2,
+		Payload: []byte{0x01, 0x02},
+		Tail:    0xEE,
+	}
+	b1, err := Marshal(&p1)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x15, 0x12, 0x34, 0x01, 0xCD, 0xAB, 0xFF, 0x77, 0x02, 0x01, 0x02, 0xEE}, b1)
+
+	var d1 packet
+	require.NoError(t, Unmarshal(b1, &d1, WithDisallowTrailingBytes(true)))
+	assert.Equal(t, p1.Header, d1.Header)
+	assert.Equal(t, p1.Release, d1.Release)
+	assert.Nil(t, d1.Test)
+	assert.Equal(t, true, d1.HasCRC)
+	assert.Equal(t, uint16(0xABCD), d1.CRC)
+	assert.Equal(t, int8(-1), d1.Signed)
+	assert.Equal(t, uint8(0x77), d1.Extra)
+	assert.Equal(t, []byte{0x01, 0x02}, d1.Payload)
+	assert.Equal(t, uint8(0xEE), d1.Tail)
+
+	// Case 2: TestMode=1, HasCRC=false, Signed=0, PayLen=0
+	p2 := packet{
+		Header:  &header{TestMode: 1, Reserved: 0x03},
+		Release: &releaseCfg{A: 0x9999}, // must be skipped
+		Test:    &testCfg{B: 0x01020304},
+		HasCRC:  false,
+		CRC:     0xFFFF, // must be skipped
+		Signed:  0,
+		Extra:   0x88, // must be skipped
+		PayLen:  0,
+		Payload: []byte{0x99}, // must be skipped
+		Tail:    0x55,
+	}
+	b2, err := Marshal(&p2)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x83, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x55}, b2)
+
+	var d2 packet
+	require.NoError(t, Unmarshal(b2, &d2, WithDisallowTrailingBytes(true)))
+	assert.Equal(t, p2.Header, d2.Header)
+	assert.Nil(t, d2.Release)
+	assert.Equal(t, p2.Test, d2.Test)
+	assert.Equal(t, false, d2.HasCRC)
+	assert.Equal(t, uint16(0), d2.CRC)
+	assert.Equal(t, uint8(0), d2.Extra)
+	assert.Nil(t, d2.Payload)
+	assert.Equal(t, uint8(0x55), d2.Tail)
+
+	// Case 3: nil parent pointer in condition path safely evaluates to false
+	p3 := packet{
+		Header:  nil,
+		Release: &releaseCfg{A: 0x1111},
+		Tail:    0x42,
+	}
+	b3, err := Marshal(&p3)
+	require.NoError(t, err)
+	// Header(nil skipped), Release(cond false), Test(cond false), HasCRC(0), Signed(0), PayLen(0), Tail(0x42)
+	assert.Equal(t, []byte{0x00, 0x00, 0x00, 0x42}, b3)
+}
+
+func TestConditionalFieldWithBitFieldAndHexLiteral(t *testing.T) {
+	type bitCond struct {
+		Kind uint8 `encode:"bitCount:4" decode:"bitCount:4"`
+		Opt  uint8 `encode:"bitCount:4,if:Kind==0x0A" decode:"bitCount:4,if:Kind==0x0A"`
+		Next uint8
+	}
+
+	withOpt := bitCond{Kind: 0x0A, Opt: 0x05, Next: 0x77}
+	b1, err := Marshal(&withOpt)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xA5, 0x77}, b1)
+
+	var d1 bitCond
+	require.NoError(t, Unmarshal(b1, &d1, WithDisallowTrailingBytes(true)))
+	assert.Equal(t, withOpt, d1)
+
+	withoutOpt := bitCond{Kind: 0x03, Opt: 0x0F, Next: 0x77}
+	b2, err := Marshal(&withoutOpt)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x30, 0x77}, b2)
+
+	var d2 bitCond
+	require.NoError(t, Unmarshal(b2, &d2, WithDisallowTrailingBytes(true)))
+	assert.Equal(t, bitCond{Kind: 0x03, Opt: 0, Next: 0x77}, d2)
+}
+
+func TestConditionalTagValidationErrors(t *testing.T) {
+	type forwardRef struct {
+		Val  uint8 `encode:"if:Mode==1"`
+		Mode uint8
+	}
+	type badOp struct {
+		Mode uint8
+		Val  uint8 `encode:"if:Mode=1"`
+	}
+	type badBool struct {
+		Flag bool
+		Val  uint8 `encode:"if:Flag==1"`
+	}
+	type negOnUint struct {
+		Mode uint8
+		Val  uint8 `encode:"if:Mode==-1"`
+	}
+	type nonScalarRef struct {
+		Name string `encode:"byteCount:4"`
+		Val  uint8  `encode:"if:Name==1"`
+	}
+	type dupIf struct {
+		Mode uint8
+		Val  uint8 `encode:"if:Mode==1,if:Mode!=0"`
+	}
+
+	_, err := Marshal(forwardRef{})
+	assert.Error(t, err)
+	_, err = Marshal(badOp{})
+	assert.Error(t, err)
+	_, err = Marshal(badBool{})
+	assert.Error(t, err)
+	_, err = Marshal(negOnUint{})
+	assert.Error(t, err)
+	_, err = Marshal(nonScalarRef{})
+	assert.Error(t, err)
+	_, err = Marshal(dupIf{})
+	assert.Error(t, err)
+}
